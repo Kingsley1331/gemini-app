@@ -328,11 +328,16 @@ is off and HTTP 500 if Firebase is missing.
 ## Running locally
 
 ```bash
-npm run dev     # start the dev server on http://localhost:3000
-npm run build   # production build
-npm run start   # run the production build locally
-npm run lint    # ESLint
+npm run dev        # start the dev server on http://localhost:3000
+npm run dev:local  # same, with the fixes described below
+npm run build      # production build
+npm run start      # run the production build locally
+npm run lint       # ESLint
 ```
+
+Use `npm run dev:local` if AI requests fail with `fetch failed` or
+`Connection error` (Node doesn't trust a certificate your system trusts), or if
+an old API key set in the OS is used instead of the one in `.env.local`.
 
 Reminder: after editing `.env.local`, **restart** `npm run dev` - Next.js reads
 env files at startup.
