@@ -53,13 +53,19 @@ async function deleteTmpGeneratedIcons(id: string) {
 
 function extractInlineData(response: {
   candidates?: Array<{
-    content?: { parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }> };
+    content?: {
+      parts?: Array<{
+        thought?: boolean;
+        inlineData?: { data?: string; mimeType?: string };
+      }>;
+    };
   }>;
 }): { data: string; mimeType: string } | null {
   const candidates = response.candidates || [];
   for (const candidate of candidates) {
     const parts = candidate.content?.parts || [];
     for (const part of parts) {
+      if (part.thought) continue; // interim draft image, not the final output
       if (part.inlineData?.data && part.inlineData?.mimeType) {
         return {
           data: part.inlineData.data,
@@ -121,7 +127,11 @@ async function generateIconWithModel(
     throw new Error(`No image data returned from model ${modelName}`);
   }
 
-  const icon512Buffer = Buffer.from(inlineData.data, "base64");
+  // Image models return 1K output, often as JPEG, so convert to a real 512px PNG.
+  const icon512Buffer = await sharp(Buffer.from(inlineData.data, "base64"))
+    .resize(512, 512, { fit: "cover" })
+    .png()
+    .toBuffer();
   const icon192Buffer = await sharp(icon512Buffer)
     .resize(192, 192, { fit: "cover" })
     .png()
@@ -223,8 +233,8 @@ export async function POST(
 
       const genAI = new GoogleGenerativeAI(apiKey);
       const modelOrder = pro
-        ? ["gemini-3-pro-image-preview", "gemini-2.5-flash-image"]
-        : ["gemini-2.5-flash-image", "gemini-3-pro-image-preview"];
+        ? ["gemini-nano-banana-3", "gemini-3-pro-image"]
+        : ["gemini-3.1-flash-lite-image", "gemini-nano-banana-3"];
 
       // Generate a single 512x512 icon and resize to 192x192 so both sizes
       // show the same image (two separate API calls would produce different icons).

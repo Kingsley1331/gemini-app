@@ -5,6 +5,7 @@ type InlineDataResponse = {
   candidates?: Array<{
     content?: {
       parts?: Array<{
+        thought?: boolean;
         inlineData?: {
           data?: string;
           mimeType?: string;
@@ -19,6 +20,9 @@ const PRESERVABLE_RASTER_MIME_TYPES = new Set([
   "image/jpeg",
   "image/webp",
 ]);
+
+const NANO_BANANA_3_MODEL = "gemini-nano-banana-3";
+const SVG_MODEL = "gemini-3.5-flash-lite";
 
 const TRANSPARENT_BACKGROUND_MIME_TYPE = "image/png";
 const DEFAULT_SOLID_BACKGROUND_COLOR = "#ffffff";
@@ -40,6 +44,7 @@ function extractInlineData(response: InlineDataResponse): { data: string; mimeTy
   for (const candidate of candidates) {
     const parts = candidate.content?.parts || [];
     for (const part of parts) {
+      if (part.thought) continue; // interim draft image, not the final output
       if (part.inlineData?.data && part.inlineData?.mimeType) {
         return {
           data: part.inlineData.data,
@@ -49,6 +54,10 @@ function extractInlineData(response: InlineDataResponse): { data: string; mimeTy
     }
   }
   return null;
+}
+
+function supportsNativeTransparency(modelName: string): boolean {
+  return modelName === NANO_BANANA_3_MODEL;
 }
 
 async function generateImageWithParts(
@@ -63,13 +72,19 @@ async function generateImageWithParts(
         };
       }
   >,
+  options: { transparentBackground: boolean },
 ) {
+  const useNativeTransparency =
+    options.transparentBackground && supportsNativeTransparency(modelName);
   const model = genAI.getGenerativeModel({ model: modelName });
   const result = await model.generateContent({
     contents: [{ role: "user", parts }],
     generationConfig: {
       // @ts-expect-error - Official multimodal generation modality
       responseModalities: ["IMAGE"],
+      ...(useNativeTransparency
+        ? { imageConfig: { background: "TRANSPARENT" } }
+        : {}),
     },
   });
 
@@ -390,8 +405,8 @@ async function finalizeRasterOutput(
 
 function getImageModelOrder(pro: boolean): string[] {
   return pro
-    ? ["gemini-3-pro-image-preview", "gemini-2.5-flash-image"]
-    : ["gemini-2.5-flash-image", "gemini-3-pro-image-preview"];
+    ? [NANO_BANANA_3_MODEL, "gemini-3-pro-image"]
+    : ["gemini-3.1-flash-lite-image", NANO_BANANA_3_MODEL];
 }
 
 function getGenAI(apiKey: string): GoogleGenerativeAI {
@@ -414,12 +429,14 @@ export async function generateRasterAsset(options: {
       ? TRANSPARENT_BACKGROUND_MIME_TYPE
       : normalizeRasterMimeType(options.outputMimeType) || undefined;
   const backgroundColor = normalizeBackgroundColor(options.backgroundColor);
-  const prompt = [
+  const buildPrompt = (modelName: string) => [
     "Create a polished application asset.",
     options.rolePrompt ? `Asset role in the app: ${options.rolePrompt}` : "",
     requestedOutputMimeType ? `Return the final asset as ${requestedOutputMimeType}.` : "",
     backgroundMode === "transparent"
-      ? "Use a single isolated subject on a simple clean background that can be removed precisely. Do not bake a checkerboard pattern into the image."
+      ? supportsNativeTransparency(modelName)
+        ? "Use a single subject isolated on a transparent background. Do not bake a checkerboard pattern into the image."
+        : "Use a single isolated subject on a simple clean background that can be removed precisely. Do not bake a checkerboard pattern into the image."
       : "",
     backgroundMode === "solid"
       ? `Use a solid ${backgroundColor} background behind the subject.`
@@ -432,7 +449,12 @@ export async function generateRasterAsset(options: {
   let lastError: string | null = null;
   for (const modelName of getImageModelOrder(Boolean(options.pro))) {
     try {
-      const generated = await generateImageWithParts(genAI, modelName, [{ text: prompt }]);
+      const generated = await generateImageWithParts(
+        genAI,
+        modelName,
+        [{ text: buildPrompt(modelName) }],
+        { transparentBackground: backgroundMode === "transparent" },
+      );
       const normalized = await finalizeRasterOutput(generated, {
         outputMimeType: requestedOutputMimeType,
         backgroundMode,
@@ -508,7 +530,7 @@ export async function editRasterAsset(options: {
             data: options.data,
           },
         },
-      ]);
+      ], { transparentBackground: effectiveBackgroundMode === "transparent" });
       const targetMimeType =
         requestedOutputMimeType ||
         normalizeRasterMimeType(generated.mimeType);
@@ -574,7 +596,7 @@ function validateSvgMarkup(svg: string): string {
 
 async function generateSvgText(prompt: string, apiKey: string): Promise<string> {
   const genAI = getGenAI(apiKey);
-  const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash" });
+  const model = genAI.getGenerativeModel({ model: SVG_MODEL });
   const result = await model.generateContent({
     contents: [{ role: "user", parts: [{ text: prompt }] }],
   });
@@ -605,7 +627,7 @@ export async function createSvgAsset(options: {
     mimeType: "image/svg+xml",
     data: Buffer.from(svgText, "utf8").toString("base64"),
     imageUrl: `data:image/svg+xml;base64,${Buffer.from(svgText, "utf8").toString("base64")}`,
-    model: "gemini-2.5-flash",
+    model: SVG_MODEL,
   };
 }
 
@@ -637,6 +659,6 @@ export async function editSvgAsset(options: {
     mimeType: "image/svg+xml",
     data: Buffer.from(nextSvgText, "utf8").toString("base64"),
     imageUrl: `data:image/svg+xml;base64,${Buffer.from(nextSvgText, "utf8").toString("base64")}`,
-    model: "gemini-2.5-flash",
+    model: SVG_MODEL,
   };
 }

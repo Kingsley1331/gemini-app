@@ -25,6 +25,11 @@ import { vscDarkPlus } from "react-syntax-highlighter/dist/esm/styles/prism";
 import { loadAppBootstrapData } from "@/lib/app-bootstrap";
 import type { AppAsset } from "@/lib/app-assets";
 import {
+  CHAT_MODELS,
+  DEFAULT_CHAT_MODEL_ID,
+  type ChatModel,
+} from "@/lib/chat-models";
+import {
   buildPreviewContextRequestMessage,
   type ChatRequestMessage,
 } from "@/lib/preview-chat-context";
@@ -63,12 +68,7 @@ type StudioClientProps = {
 
 type StudioPreviewAsset = AppAsset;
 
-type StudioModel = {
-  id: string;
-  name: string;
-  description: string;
-  provider: "gemini" | "openai" | "anthropic";
-};
+type StudioModel = ChatModel;
 
 type SelectedImage = StudioSessionImage;
 type StudioMessage = StudioSessionMessage;
@@ -129,7 +129,7 @@ export default function StudioClient({
   const [isLoading, setIsLoading] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [isMicInitializing, setIsMicInitializing] = useState(false);
-  const [selectedModel, setSelectedModel] = useState("gemini-3.1-pro-preview");
+  const [selectedModel, setSelectedModel] = useState(DEFAULT_CHAT_MODEL_ID);
   const [isModelDropdownOpen, setIsModelDropdownOpen] = useState(false);
   const [isPromptAssistantOpen, setIsPromptAssistantOpen] = useState(false);
   const [selectedImage, setSelectedImage] = useState<SelectedImage | null>(null);
@@ -160,83 +160,7 @@ export default function StudioClient({
   const cachedDraftsRef = useRef<Record<string, StudioDraftPayload>>({});
   const routeBaselineRef = useRef<StudioRouteBaseline>(starterBaseline);
 
-  const models = useMemo<StudioModel[]>(
-    () => [
-      {
-        id: "gemini-3.1-pro-preview",
-        name: "Gemini 3.1 Pro",
-        description: "Latest, most capable Gemini model",
-        provider: "gemini",
-      },
-      {
-        id: "gemini-3-pro-preview",
-        name: "Gemini 3 Pro",
-        description: "Most intelligent Gemini model",
-        provider: "gemini",
-      },
-      {
-        id: "gemini-3-flash-preview",
-        name: "Gemini 3 Flash",
-        description: "Fast and versatile",
-        provider: "gemini",
-      },
-      {
-        id: "gemini-2.0-flash",
-        name: "Gemini 2.0 Flash",
-        description: "Fastest Gemini model",
-        provider: "gemini",
-      },
-      {
-        id: "gpt-5.4-thinking",
-        name: "GPT-5.4 Thinking",
-        description: "High-reasoning mode for harder tasks",
-        provider: "openai",
-      },
-      {
-        id: "gpt-5.2-codex",
-        name: "GPT-5.2 Codex",
-        description: "Best coding model, agentic tasks",
-        provider: "openai",
-      },
-      {
-        id: "gpt-5.2",
-        name: "GPT-5.2",
-        description: "Best for coding and agentic tasks",
-        provider: "openai",
-      },
-      {
-        id: "gpt-5-mini",
-        name: "GPT-5 mini",
-        description: "Faster, cost-efficient",
-        provider: "openai",
-      },
-      {
-        id: "gpt-5-nano",
-        name: "GPT-5 nano",
-        description: "Fastest, most cost-efficient",
-        provider: "openai",
-      },
-      {
-        id: "claude-opus-4-6",
-        name: "Claude Opus 4.6",
-        description: "Most intelligent Claude model",
-        provider: "anthropic",
-      },
-      {
-        id: "claude-sonnet-4-5",
-        name: "Claude Sonnet 4.5",
-        description: "Speed and intelligence balance",
-        provider: "anthropic",
-      },
-      {
-        id: "claude-haiku-4-5",
-        name: "Claude Haiku 4.5",
-        description: "Fastest Claude model",
-        provider: "anthropic",
-      },
-    ],
-    [],
-  );
+  const models = CHAT_MODELS;
 
   const providerLabels: Record<StudioModel["provider"], string> = {
     gemini: "Gemini",

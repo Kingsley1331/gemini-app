@@ -140,20 +140,22 @@ function getProvider(modelId: string): Provider {
 }
 ```
 
-The models offered in the picker are defined in `src/components/Chat.tsx` and
-`src/components/StudioClient.tsx`:
+The models offered in the Chat and Studio pickers are defined in
+`src/lib/chat-models.ts`:
 
-- **Gemini** (`GEMINI_API_KEY`): `gemini-3.1-pro-preview` (default),
-  `gemini-3-pro-preview`, `gemini-3-flash-preview`, `gemini-2.0-flash`
-- **OpenAI** (`OPENAI_API_KEY`): `gpt-5.4-thinking`, `gpt-5.2-codex`, `gpt-5.2`,
-  `gpt-5-mini`, `gpt-5-nano`
-- **Anthropic** (`ANTHROPIC_API_KEY`): `claude-opus-4-6`, `claude-sonnet-4-5`,
+- **Gemini** (`GEMINI_API_KEY`): `gemini-4-carbon`, `gemini-4-neon` (default,
+  paid tier only), `gemini-helium`, `gemini-3.5-flash-lite`,
+  `gemini-3.1-pro-preview`, `gemini-3-flash-preview`
+- **OpenAI** (`OPENAI_API_KEY`): `gpt-6.3-astra`, `gpt-6.2-sol`,
+  `gpt-6.1-terra`, `gpt-6-luna`, `gpt-5.4-thinking`, `gpt-5.2`
+- **Anthropic** (`ANTHROPIC_API_KEY`): `claude-fable-5-2`, `claude-opus-5-6`,
+  `claude-sonnet-5-6`, `claude-haiku-5-5`, `claude-opus-4-6`,
   `claude-haiku-4-5`
 
 **Automatic fallback:** For Gemini, `getGeminiModelOrder()` defines a fallback
 chain so requests degrade to a still-available model on transient upstream
-errors (e.g. `gemini-3.1-pro-preview` -> `gemini-3-pro-preview` ->
-`gemini-2.0-flash`). Transient errors (HTTP 429/500/502/503, "high demand",
+errors (e.g. `gemini-4-neon` -> `gemini-helium` ->
+`gemini-3.5-flash-lite`). Transient errors (HTTP 429/500/502/503, "high demand",
 rate limits) are retried before falling through.
 
 ### Getting the keys
@@ -180,15 +182,17 @@ Relevant code:
 
 **Models used** (with fallback ordering controlled by a `pro` flag):
 
-- Raster images: `gemini-3-pro-image-preview` and `gemini-2.5-flash-image`
-  (order swaps depending on `pro`).
-- SVG assets: `gemini-2.5-flash` (returns validated SVG markup; scripts and
+- Raster images with `pro`: `gemini-nano-banana-3`, then `gemini-3-pro-image`.
+- Raster images without `pro`: `gemini-3.1-flash-lite-image`, then
+  `gemini-nano-banana-3`.
+- SVG assets: `gemini-3.5-flash-lite` (returns validated SVG markup; scripts and
   inline event handlers are rejected).
 
 **Background modes** (`RasterBackgroundMode`):
 
-- `transparent` - isolate the subject on a transparent PNG. Uses remove.bg if
-  configured, otherwise a heuristic flood-fill (see next section).
+- `transparent` - isolate the subject on a transparent PNG. Nano Banana 3
+  produces transparency natively; other models use remove.bg if configured,
+  otherwise a heuristic flood-fill (see next section).
 - `solid` - flatten onto a solid `backgroundColor` (defaults to `#ffffff`).
 - `original` - keep whatever background the model produced.
 
@@ -292,7 +296,7 @@ automatically for deployments). For local dev, copy the token into `.env.local`.
 The `POST /api/generate-speech` route (`src/app/api/generate-speech/route.ts`)
 streams audio using Gemini native TTS:
 
-- Model: `gemini-2.5-pro-preview-tts`
+- Model: `gemini-3.8-flash-tts`
 - Voice: `Zephyr` (prebuilt voice config)
 - Response is streamed as newline-delimited JSON (`application/x-ndjson`) with
   base64 audio chunks.

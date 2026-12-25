@@ -49,6 +49,7 @@ import {
   ensureDraftAppAssets,
   uploadDraftAppAsset,
 } from "@/lib/app-asset-drafts";
+import { DEFAULT_CHAT_MODEL_ID } from "@/lib/chat-models";
 import { savePreviewToIDB, requestPersistentStorage } from "@/lib/preview-idb";
 import { saveApp } from "@/lib/saved-apps-idb";
 import {
@@ -2004,7 +2005,7 @@ export default function CodePreview({
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            model: studioModelId || "gemini-3.1-pro-preview",
+            model: studioModelId || DEFAULT_CHAT_MODEL_ID,
             messages: requestMessages,
             responseMode: "component_edit_compact",
           }),

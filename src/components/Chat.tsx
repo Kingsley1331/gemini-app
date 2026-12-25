@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback, useMemo } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   Send,
@@ -26,6 +26,7 @@ import { twMerge } from "tailwind-merge";
 import MessageItem, { Message } from "./MessageItem";
 import type { AppAsset } from "@/lib/app-assets";
 import { loadAppBootstrapData } from "@/lib/app-bootstrap";
+import { CHAT_MODELS, DEFAULT_CHAT_MODEL_ID } from "@/lib/chat-models";
 import {
   buildPreviewContextRequestMessage,
   type ChatRequestMessage,
@@ -590,7 +591,7 @@ export default function Chat() {
   const [isGeneratingSpeech, setIsGeneratingSpeech] = useState<string | null>(
     null,
   );
-  const [selectedModel, setSelectedModel] = useState("gemini-3.1-pro-preview");
+  const [selectedModel, setSelectedModel] = useState(DEFAULT_CHAT_MODEL_ID);
   const [isModelDropdownOpen, setIsModelDropdownOpen] = useState(false);
   const [isRichText, setIsRichText] = useState(
     () => getChatSessionState().isRichText,
@@ -612,86 +613,7 @@ export default function Chat() {
   } | null>(() => getChatSessionState().selectedImage);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  const models = useMemo(
-    () => [
-      // Gemini
-      {
-        id: "gemini-3.1-pro-preview",
-        name: "Gemini 3.1 Pro",
-        description: "Latest, most capable Gemini model",
-        provider: "gemini",
-      },
-      {
-        id: "gemini-3-pro-preview",
-        name: "Gemini 3 Pro",
-        description: "Most intelligent Gemini model",
-        provider: "gemini",
-      },
-      {
-        id: "gemini-3-flash-preview",
-        name: "Gemini 3 Flash",
-        description: "Fast and versatile",
-        provider: "gemini",
-      },
-      {
-        id: "gemini-2.0-flash",
-        name: "Gemini 2.0 Flash",
-        description: "Fastest Gemini model",
-        provider: "gemini",
-      },
-      // OpenAI
-      {
-        id: "gpt-5.4-thinking",
-        name: "GPT-5.4 Thinking",
-        description: "High-reasoning mode for harder tasks",
-        provider: "openai",
-      },
-      {
-        id: "gpt-5.2-codex",
-        name: "GPT-5.2 Codex",
-        description: "Best coding model, agentic tasks",
-        provider: "openai",
-      },
-      {
-        id: "gpt-5.2",
-        name: "GPT-5.2",
-        description: "Best for coding and agentic tasks",
-        provider: "openai",
-      },
-      {
-        id: "gpt-5-mini",
-        name: "GPT-5 mini",
-        description: "Faster, cost-efficient",
-        provider: "openai",
-      },
-      {
-        id: "gpt-5-nano",
-        name: "GPT-5 nano",
-        description: "Fastest, most cost-efficient",
-        provider: "openai",
-      },
-      // Anthropic
-      {
-        id: "claude-opus-4-6",
-        name: "Claude Opus 4.6",
-        description: "Most intelligent Claude model",
-        provider: "anthropic",
-      },
-      {
-        id: "claude-sonnet-4-5",
-        name: "Claude Sonnet 4.5",
-        description: "Speed and intelligence balance",
-        provider: "anthropic",
-      },
-      {
-        id: "claude-haiku-4-5",
-        name: "Claude Haiku 4.5",
-        description: "Fastest Claude model",
-        provider: "anthropic",
-      },
-    ],
-    [],
-  );
+  const models = CHAT_MODELS;
 
   const providerLabels: Record<string, string> = {
     gemini: "Gemini",
@@ -941,7 +863,8 @@ export default function Chat() {
           bytes[i] = binaryString.charCodeAt(i);
         }
 
-        if (mimeType.includes("audio/L16")) {
+        // Casing varies by TTS model ("audio/L16" vs "audio/l16").
+        if (mimeType.toLowerCase().includes("audio/l16")) {
           // Convert Int16 PCM to Float32
           const int16Array = new Int16Array(bytes.buffer);
           const float32Array = new Float32Array(int16Array.length);

@@ -27,14 +27,14 @@ export async function POST(req: Request) {
 
     // Reverting to the specialized TTS model which supports native audio output
     const model = genAI.getGenerativeModel({
-      model: "gemini-2.5-pro-preview-tts",
+      model: "gemini-3.8-flash-tts",
     });
 
     const result = await model.generateContentStream({
       contents: [{ role: "user", parts: [{ text }] }],
       generationConfig: {
         // @ts-expect-error - Newer Gemini feature
-        responseModalities: ["audio"],
+        responseModalities: ["AUDIO"],
         // speechConfig is a newer feature
         speechConfig: {
           voiceConfig: {

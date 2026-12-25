@@ -7,6 +7,7 @@ import {
 import OpenAI from "openai";
 import Anthropic from "@anthropic-ai/sdk";
 import { NextResponse } from "next/server";
+import { DEFAULT_CHAT_MODEL_ID } from "@/lib/chat-models";
 import {
   componentEditResponseFormatInstruction,
   previewEditResponseFormatInstruction,
@@ -90,14 +91,20 @@ function countInlineAttachments(messages: ChatMessage[]): number {
 }
 
 function getGeminiModelOrder(modelId: string): string[] {
-  if (modelId === "gemini-3.1-pro-preview") {
-    return ["gemini-3.1-pro-preview", "gemini-3-pro-preview", "gemini-2.0-flash"];
+  if (modelId === "gemini-4-carbon") {
+    return ["gemini-4-carbon", "gemini-4-neon", "gemini-helium"];
   }
-  if (modelId === "gemini-3-pro-preview") {
-    return ["gemini-3-pro-preview", "gemini-3-flash-preview", "gemini-2.0-flash"];
+  if (modelId === "gemini-4-neon") {
+    return ["gemini-4-neon", "gemini-helium", "gemini-3.5-flash-lite"];
+  }
+  if (modelId === "gemini-helium") {
+    return ["gemini-helium", "gemini-3.5-flash-lite"];
+  }
+  if (modelId === "gemini-3.1-pro-preview") {
+    return ["gemini-3.1-pro-preview", "gemini-helium", "gemini-3.5-flash-lite"];
   }
   if (modelId === "gemini-3-flash-preview") {
-    return ["gemini-3-flash-preview", "gemini-2.0-flash"];
+    return ["gemini-3-flash-preview", "gemini-3.5-flash-lite"];
   }
   return [modelId];
 }
@@ -611,7 +618,9 @@ async function streamAnthropic(
 
         const response = await anthropic.messages.create({
           model: modelId,
-          max_tokens: 8192,
+          // Thinking tokens count toward this limit on current Claude models, so
+          // a low cap can cut off generated code. 64K is Haiku 4.5's maximum.
+          max_tokens: 64000,
           system: systemInstructionText,
           messages: anthropicMessages,
           stream: true,
@@ -716,7 +725,7 @@ export async function POST(req: Request) {
     const modelId =
       typeof userModel === "string" && userModel
         ? userModel
-        : "gemini-3.1-pro-preview";
+        : DEFAULT_CHAT_MODEL_ID;
     const provider = getProvider(modelId);
     const effectiveResponseMode: ChatResponseMode =
       responseMode === "preview_edit_compact"
