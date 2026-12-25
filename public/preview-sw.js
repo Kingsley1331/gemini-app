@@ -60,6 +60,11 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
 
+  // The dev server reuses file names when code changes, so caching its files
+  // would keep serving old code. Production file names change with content.
+  const isDevServer = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (isDevServer && url.pathname.startsWith("/_next/")) return;
+
   async function matchAnyCachedAssetByKey(cache, assetKey) {
     try {
       const requests = await cache.keys();

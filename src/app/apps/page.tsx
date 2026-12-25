@@ -617,7 +617,11 @@ export default function AppsPage() {
             {apps.map((app) => (
               <div
                 key={app.id}
-                onClick={() => router.push(`/preview/${app.id}`)}
+                // A full page load, because browsers decide whether an app can be
+                // installed when its page loads.
+                onClick={() =>
+                  window.location.assign(`/preview/${encodeURIComponent(app.id)}`)
+                }
                 className="group relative flex flex-col items-center gap-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 cursor-pointer hover:border-zinc-400 dark:hover:border-zinc-600 hover:shadow-md transition-all"
               >
                 <div className="absolute top-2 left-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-all">

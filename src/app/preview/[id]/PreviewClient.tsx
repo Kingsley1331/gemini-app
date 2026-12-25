@@ -81,7 +81,7 @@ function getInstallHelpMessage(): string {
     return "Open the browser menu and tap Install, or use Add to Home screen.";
   }
   if (isChrome && isAndroid) {
-    return "Open the menu (three dots) and tap Install app or Add to Home screen.";
+    return "Tap Chrome's own menu (the three dots beside the web address), then tap Install app or Add to Home screen. If it says Open instead, the app is already installed.";
   }
   if (isAndroid) {
     return "Open your browser menu and tap Add to Home screen or Install app.";
@@ -366,6 +366,27 @@ export default function PreviewClient() {
     }
   });
   const isBarVisible = !isInstalled && !isFullScreen && !isBarHidden;
+  // Remembers that this browser has an installed copy, so "Refresh installed
+  // app" is only offered when there is one.
+  const [hasInstalledCopy, setHasInstalledCopy] = useState(() => {
+    try {
+      return localStorage.getItem(`pwa-preview-${id}-installed`) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const rememberInstalledCopy = useCallback(
+    (installed: boolean) => {
+      setHasInstalledCopy(installed);
+      try {
+        if (installed) localStorage.setItem(`pwa-preview-${id}-installed`, "1");
+        else localStorage.removeItem(`pwa-preview-${id}-installed`);
+      } catch {
+        // best-effort
+      }
+    },
+    [id],
+  );
   const [isInstalling, setIsInstalling] = useState(false);
   const [isRefreshingInstallCache, setIsRefreshingInstallCache] = useState(false);
   const [refreshInstallStatus, setRefreshInstallStatus] = useState<string | null>(null);
@@ -840,12 +861,23 @@ export default function PreviewClient() {
       const promptEvent = event as BeforeInstallPromptEvent;
       promptEvent.preventDefault();
       setDeferredInstallPrompt(promptEvent);
+      // Browsers only offer this when the app isn't installed.
+      rememberInstalledCopy(false);
     };
 
     const onAppInstalled = () => {
       setIsInstalled(true);
       setDeferredInstallPrompt(null);
+      rememberInstalledCopy(true);
     };
+
+    if (isRunningAsInstalledApp()) {
+      try {
+        localStorage.setItem(`pwa-preview-${id}-installed`, "1");
+      } catch {
+        // best-effort
+      }
+    }
 
     window.addEventListener("beforeinstallprompt", onBeforeInstallPrompt);
     window.addEventListener("appinstalled", onAppInstalled);
@@ -854,7 +886,7 @@ export default function PreviewClient() {
       window.removeEventListener("beforeinstallprompt", onBeforeInstallPrompt);
       window.removeEventListener("appinstalled", onAppInstalled);
     };
-  }, []);
+  }, [id, rememberInstalledCopy]);
 
   useEffect(() => {
     if (!id || !hasGeneratedIcon || !iconVersion || isInstalled) {
@@ -885,9 +917,13 @@ export default function PreviewClient() {
       const choice = await deferredInstallPrompt.userChoice;
       if (choice.outcome === "accepted") {
         setIsInstalled(true);
+        rememberInstalledCopy(true);
       }
-      setDeferredInstallPrompt(null);
+    } catch {
+      // The saved prompt is no longer valid, so explain the manual way instead.
+      setShowInstallHelp(true);
     } finally {
+      setDeferredInstallPrompt(null);
       setIsInstalling(false);
     }
   };
@@ -1020,13 +1056,12 @@ export default function PreviewClient() {
       {isBarVisible ? (
         <PreviewBar
           appName={previewData.name}
-          canPromptInstall={Boolean(deferredInstallPrompt)}
           isInstalling={isInstalling}
           onInstall={handleInstallClick}
           isRefreshing={isRefreshingInstallCache}
           refreshStatus={refreshInstallStatus}
-          onRefresh={handleRefreshInstalledApp}
-          showIconNote={showIconRefreshNotice}
+          onRefresh={hasInstalledCopy ? handleRefreshInstalledApp : null}
+          showIconNote={hasInstalledCopy && showIconRefreshNotice}
           onDismissIconNote={dismissIconRefreshNotice}
           onFullScreen={document.fullscreenEnabled ? handleFullScreen : null}
           onClose={hideBar}
@@ -1080,11 +1115,17 @@ export default function PreviewClient() {
                 color: "#3f3f46",
               }}
             >
-              Install prompt is not available right now. {installHelpMessage}
+              {deferredInstallPrompt
+                ? "This app is ready to install."
+                : installHelpMessage}
             </p>
             <button
               type="button"
-              onClick={() => setShowInstallHelp(false)}
+              onClick={() => {
+                setShowInstallHelp(false);
+                // The browser's prompt can arrive while this dialog is open.
+                if (deferredInstallPrompt) void handleInstallClick();
+              }}
               style={{
                 marginTop: "0.9rem",
                 width: "100%",
@@ -1098,7 +1139,7 @@ export default function PreviewClient() {
                 cursor: "pointer",
               }}
             >
-              Got it
+              {deferredInstallPrompt ? "Install" : "Got it"}
             </button>
           </div>
         </div>
