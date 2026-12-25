@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback, useMemo } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   Send,
@@ -24,7 +24,17 @@ import { motion, AnimatePresence } from "framer-motion";
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
 import MessageItem, { Message } from "./MessageItem";
+import type { AppAsset } from "@/lib/app-assets";
 import { loadAppBootstrapData } from "@/lib/app-bootstrap";
+import { CHAT_MODELS, DEFAULT_CHAT_MODEL_ID } from "@/lib/chat-models";
+import {
+  buildPreviewContextRequestMessage,
+  type ChatRequestMessage,
+} from "@/lib/preview-chat-context";
+import {
+  extractLatestPreviewableCodeBlock,
+  parsePreviewEditResponse,
+} from "@/lib/preview-edit-response";
 import {
   getChatSessionState,
   resetChatSessionState,
@@ -59,6 +69,8 @@ function cn(...inputs: ClassValue[]) {
 const SELECTED_MODEL_STORAGE_KEY = "selectedModel";
 const MAX_AUTO_ASSETS = 8;
 const ASSET_PLACEHOLDER_REGEX = /__ASSET_([a-zA-Z0-9_-]+)__/g;
+const CHAT_REQUEST_TARGET_BYTES = 4_000_000;
+const CHAT_REQUEST_HISTORY_WINDOWS = [null, 12, 8, 4, 0] as const;
 const VISUAL_INTENT_KEYWORDS = [
   "gallery",
   "beautiful photographs",
@@ -88,6 +100,12 @@ function hasVisualIntent(input: string): boolean {
   return VISUAL_INTENT_KEYWORDS.some((keyword) => normalized.includes(keyword));
 }
 
+function requestsTransparentBackground(input: string): boolean {
+  return /\b(transparent background|transparent png|png with transparency|alpha transparency|alpha channel|no background|remove background|cut out|cutout|isolated sprite|isolated subject)\b/i.test(
+    input,
+  );
+}
+
 type VisualAttachment = {
   url: string;
   mimeType: string;
@@ -104,6 +122,73 @@ type PlannedAsset = {
 type GeneratedAsset = PlannedAsset & {
   attachment: VisualAttachment;
 };
+
+type ChatRequestClientMeta = {
+  estimatedBytes: number;
+  trimmedHistory: boolean;
+  droppedHistoryCount: number;
+  historyWindow: number | null;
+  hasCurrentTurnAttachment: boolean;
+  hasPreviewContext: boolean;
+  hasAssetContext: boolean;
+};
+
+type ChatRequestPayload = {
+  model: string;
+  messages: ChatRequestMessage[];
+  responseMode?: "preview_edit_compact";
+  clientMeta: ChatRequestClientMeta;
+};
+
+function getPreviewAssetsFromAttachments(
+  attachments: Message["attachments"],
+): AppAsset[] {
+  return (
+    attachments?.flatMap((attachment) =>
+      typeof attachment.assetKey === "string"
+        ? [{
+            assetKey: attachment.assetKey,
+            mimeType: attachment.mimeType,
+            url: attachment.url,
+            data: attachment.data,
+          }]
+        : [],
+    ) || []
+  );
+}
+
+function getLatestAppsEditDraft(
+  messages: Message[],
+  appId: string,
+): ({
+  language: string;
+  code: string;
+} & {
+  appName?: string;
+  assets: AppAsset[];
+}) | null {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (
+      message?.role !== "assistant" ||
+      message.previewContext?.source !== "apps" ||
+      message.previewContext.appId !== appId
+    ) {
+      continue;
+    }
+
+    const extractedCodeBlock = message.previewArtifact || extractLatestPreviewableCodeBlock(message.content);
+    if (!extractedCodeBlock) continue;
+
+    return {
+      ...extractedCodeBlock,
+      appName: message.previewContext.appName,
+      assets: getPreviewAssetsFromAttachments(message.attachments),
+    };
+  }
+
+  return null;
+}
 
 function getLatestAppsEditContext(
   messages: Message[],
@@ -363,10 +448,10 @@ function buildAssetContextMessage(
 
   return `Generated visual assets for the request: "${userPrompt}".
 
-These attachments are intended to be used directly in the generated app/game code as in-scene assets (sprites/backgrounds/UI images), not as separate outputs.
+These assets are intended to be used directly in the generated app/game code as in-scene assets (sprites/backgrounds/UI images), not as separate outputs.
 
 Requirements:
-- Use these attached images directly in the implementation.
+- Use the listed asset placeholders directly in the implementation.
 - Define a clear in-code asset map/object with descriptive keys.
 - Build the app/game so the generated assets appear inside the experience.
 - Do not ask for separate image generation.
@@ -377,9 +462,97 @@ ${assets
   .join("\n")}
 - For game sprites, normalize rendering size with explicit width/height values and object-fit style logic in code.
 - If a sprite includes excess transparent padding, compensate with tuned draw offsets and collision bounds.
+- If the app/game uses canvas gameplay collisions or hitboxes, keep window.__studioColliderRegistry.entries updated with stable entity IDs and authoritative collisionBounds.
+- Preserve existing collider registry logic when modifying gameplay code unless the user explicitly asks to remove it.
 
 Asset manifest:
 ${manifest}`;
+}
+
+function estimateJsonPayloadBytes(payload: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(payload)).length;
+}
+
+function trimHistoryMessages(
+  messages: ChatRequestMessage[],
+  historyWindow: number | null,
+): ChatRequestMessage[] {
+  if (historyWindow === null) return [...messages];
+  if (historyWindow <= 0) return [];
+  return messages.slice(-historyWindow);
+}
+
+function normalizeChatHistoryStart(
+  messages: ChatRequestMessage[],
+): ChatRequestMessage[] {
+  const normalized = [...messages];
+  while (normalized.length > 0 && normalized[0]?.role !== "user") {
+    normalized.shift();
+  }
+  return normalized;
+}
+
+function buildChatRequestPayload({
+  model,
+  historyMessages,
+  historyWindow,
+  previewContextMessage,
+  assetContextMessage,
+  latestUserMessage,
+  responseMode,
+}: {
+  model: string;
+  historyMessages: ChatRequestMessage[];
+  historyWindow: number | null;
+  previewContextMessage?: ChatRequestMessage | null;
+  assetContextMessage?: ChatRequestMessage | null;
+  latestUserMessage: ChatRequestMessage;
+  responseMode?: "preview_edit_compact";
+}): ChatRequestPayload {
+  const trimmedHistory = trimHistoryMessages(historyMessages, historyWindow);
+  const composedMessages = normalizeChatHistoryStart([
+    ...trimmedHistory,
+    ...(previewContextMessage ? [previewContextMessage] : []),
+    ...(assetContextMessage ? [assetContextMessage] : []),
+    latestUserMessage,
+  ]);
+  const payloadBase = {
+    model,
+    messages: composedMessages,
+    ...(responseMode ? { responseMode } : {}),
+  };
+
+  return {
+    ...payloadBase,
+    clientMeta: {
+      estimatedBytes: estimateJsonPayloadBytes(payloadBase),
+      trimmedHistory: historyWindow !== null && trimmedHistory.length !== historyMessages.length,
+      droppedHistoryCount: Math.max(0, historyMessages.length - trimmedHistory.length),
+      historyWindow,
+      hasCurrentTurnAttachment: Boolean(latestUserMessage.attachments?.length),
+      hasPreviewContext: Boolean(previewContextMessage),
+      hasAssetContext: Boolean(assetContextMessage),
+    },
+  };
+}
+
+async function getResponseErrorMessage(response: Response): Promise<string> {
+  try {
+    const payload = await response.json();
+    if (payload && typeof payload === "object") {
+      const details =
+        typeof payload.details === "string"
+          ? payload.details
+          : typeof payload.error === "string"
+            ? payload.error
+            : null;
+      if (details) return details;
+    }
+  } catch {
+    // Fall back to status text below.
+  }
+
+  return response.statusText || "Failed to get response";
 }
 
 function extractGeneratedImage(
@@ -418,7 +591,7 @@ export default function Chat() {
   const [isGeneratingSpeech, setIsGeneratingSpeech] = useState<string | null>(
     null,
   );
-  const [selectedModel, setSelectedModel] = useState("gemini-3.1-pro-preview");
+  const [selectedModel, setSelectedModel] = useState(DEFAULT_CHAT_MODEL_ID);
   const [isModelDropdownOpen, setIsModelDropdownOpen] = useState(false);
   const [isRichText, setIsRichText] = useState(
     () => getChatSessionState().isRichText,
@@ -440,86 +613,7 @@ export default function Chat() {
   } | null>(() => getChatSessionState().selectedImage);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  const models = useMemo(
-    () => [
-      // Gemini
-      {
-        id: "gemini-3.1-pro-preview",
-        name: "Gemini 3.1 Pro",
-        description: "Latest, most capable Gemini model",
-        provider: "gemini",
-      },
-      {
-        id: "gemini-3-pro-preview",
-        name: "Gemini 3 Pro",
-        description: "Most intelligent Gemini model",
-        provider: "gemini",
-      },
-      {
-        id: "gemini-3-flash-preview",
-        name: "Gemini 3 Flash",
-        description: "Fast and versatile",
-        provider: "gemini",
-      },
-      {
-        id: "gemini-2.0-flash",
-        name: "Gemini 2.0 Flash",
-        description: "Fastest Gemini model",
-        provider: "gemini",
-      },
-      // OpenAI
-      {
-        id: "gpt-5.4-thinking",
-        name: "GPT-5.4 Thinking",
-        description: "High-reasoning mode for harder tasks",
-        provider: "openai",
-      },
-      {
-        id: "gpt-5.2-codex",
-        name: "GPT-5.2 Codex",
-        description: "Best coding model, agentic tasks",
-        provider: "openai",
-      },
-      {
-        id: "gpt-5.2",
-        name: "GPT-5.2",
-        description: "Best for coding and agentic tasks",
-        provider: "openai",
-      },
-      {
-        id: "gpt-5-mini",
-        name: "GPT-5 mini",
-        description: "Faster, cost-efficient",
-        provider: "openai",
-      },
-      {
-        id: "gpt-5-nano",
-        name: "GPT-5 nano",
-        description: "Fastest, most cost-efficient",
-        provider: "openai",
-      },
-      // Anthropic
-      {
-        id: "claude-opus-4-6",
-        name: "Claude Opus 4.6",
-        description: "Most intelligent Claude model",
-        provider: "anthropic",
-      },
-      {
-        id: "claude-sonnet-4-5",
-        name: "Claude Sonnet 4.5",
-        description: "Speed and intelligence balance",
-        provider: "anthropic",
-      },
-      {
-        id: "claude-haiku-4-5",
-        name: "Claude Haiku 4.5",
-        description: "Fastest Claude model",
-        provider: "anthropic",
-      },
-    ],
-    [],
-  );
+  const models = CHAT_MODELS;
 
   const providerLabels: Record<string, string> = {
     gemini: "Gemini",
@@ -769,7 +863,8 @@ export default function Chat() {
           bytes[i] = binaryString.charCodeAt(i);
         }
 
-        if (mimeType.includes("audio/L16")) {
+        // Casing varies by TTS model ("audio/L16" vs "audio/l16").
+        if (mimeType.toLowerCase().includes("audio/l16")) {
           // Convert Int16 PCM to Float32
           const int16Array = new Int16Array(bytes.buffer);
           const float32Array = new Float32Array(int16Array.length);
@@ -1105,11 +1200,16 @@ export default function Chat() {
           const prompt = normalizedInput.toLowerCase().startsWith("/image ")
             ? messageInput.slice(7)
             : messageInput;
+          const wantsTransparentBackground = requestsTransparentBackground(prompt);
 
           const response = await fetch("/api/generate-image", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ prompt }),
+            body: JSON.stringify({
+              prompt,
+              outputMimeType: wantsTransparentBackground ? "image/png" : undefined,
+              backgroundMode: wantsTransparentBackground ? "transparent" : "original",
+            }),
           });
 
           const data = await response.json();
@@ -1140,14 +1240,22 @@ export default function Chat() {
               ? (
                   await Promise.allSettled(
                     assetPlan.map(async (asset) => {
+                      const useTransparentBackground =
+                        asset.name !== "scene_background" &&
+                        (normalizedInput.toLowerCase().includes("game") ||
+                          normalizedInput.toLowerCase().includes("clone"));
                       const response = await fetch("/api/generate-image", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({
                           prompt: `${asset.prompt}\n\nUser request context: ${normalizedInput}`,
                           removeBackground:
-                            asset.name !== "scene_background" &&
+                            useTransparentBackground &&
                             normalizedInput.toLowerCase().includes("game"),
+                          outputMimeType: useTransparentBackground ? "image/png" : undefined,
+                          backgroundMode: useTransparentBackground
+                            ? "transparent"
+                            : "original",
                         }),
                       });
                       const data = await response.json();
@@ -1203,58 +1311,135 @@ export default function Chat() {
           const activeAssets =
             generatedAssets.length > 0 ? generatedAssets : reusedAssets;
 
-          const requestMessages: Message[] = [...messages, userMessage];
-          // Some providers reject histories that do not start with a user turn.
-          while (requestMessages.length > 0 && requestMessages[0]?.role !== "user") {
-            requestMessages.shift();
+          const historyMessages: ChatRequestMessage[] = messages.map((message) => ({
+            role: message.role,
+            content: message.content,
+          }));
+          const latestUserRequestMessage: ChatRequestMessage = {
+            role: "user",
+            content: userMessage.content,
+            attachments: selectedImage
+              ? [
+                  {
+                    mimeType: selectedImage.mimeType,
+                    data: selectedImage.data,
+                  },
+                ]
+              : undefined,
+          };
+          let previewContextMessage: ChatRequestMessage | null = null;
+          if (activeAppsEditContext?.appId) {
+            const latestDraft = getLatestAppsEditDraft(
+              messages,
+              activeAppsEditContext.appId,
+            );
+            const loadedApp = await loadAppBootstrapData(activeAppsEditContext.appId);
+            const previewSeed =
+              latestDraft && loadedApp
+                ? {
+                    title:
+                      latestDraft.appName ||
+                      loadedApp.name ||
+                      activeAppsEditContext.appName ||
+                      "My App",
+                    code: latestDraft.code,
+                    language: latestDraft.language,
+                    assets: latestDraft.assets.length > 0
+                      ? latestDraft.assets
+                      : loadedApp.assets,
+                  }
+                : latestDraft
+                  ? {
+                      title:
+                        latestDraft.appName ||
+                        activeAppsEditContext.appName ||
+                        "My App",
+                      code: latestDraft.code,
+                      language: latestDraft.language,
+                      assets: latestDraft.assets,
+                    }
+                  : loadedApp
+                    ? {
+                        title:
+                          loadedApp.name ||
+                          activeAppsEditContext.appName ||
+                          "My App",
+                        code: loadedApp.code,
+                        language: loadedApp.language,
+                        assets: loadedApp.assets,
+                      }
+                    : null;
+
+            if (previewSeed) {
+              previewContextMessage = await buildPreviewContextRequestMessage({
+                title: previewSeed.title,
+                code: previewSeed.code,
+                language: previewSeed.language,
+                assets: previewSeed.assets,
+              });
+            }
           }
-          if (activeAssets.length > 0) {
-            const syntheticAssetMessage: Message = {
-              id: `${userMessage.id}-assets`,
-              role: "user",
-              content: buildAssetContextMessage(
-                normalizedInput,
-                activeAssets,
-              ),
-              type: "text",
-              attachments: activeAssets.map((asset) => ({
-                ...asset.attachment,
-                assetKey: asset.name,
-              })),
-            };
-            requestMessages.splice(requestMessages.length - 1, 0, syntheticAssetMessage);
+          const assetContextMessage: ChatRequestMessage | null =
+            activeAssets.length > 0
+              ? {
+                  role: "user",
+                  content: buildAssetContextMessage(
+                    normalizedInput,
+                    activeAssets,
+                  ),
+                }
+              : null;
+          const responseMode = previewContextMessage
+            ? "preview_edit_compact" as const
+            : undefined;
+
+          let chatPayload = buildChatRequestPayload({
+            model: selectedModel,
+            historyMessages,
+            historyWindow: null,
+            previewContextMessage,
+            assetContextMessage,
+            latestUserMessage: latestUserRequestMessage,
+            responseMode,
+          });
+
+          if (chatPayload.clientMeta.estimatedBytes > CHAT_REQUEST_TARGET_BYTES) {
+            for (const historyWindow of CHAT_REQUEST_HISTORY_WINDOWS.slice(1)) {
+              const candidatePayload = buildChatRequestPayload({
+                model: selectedModel,
+                historyMessages,
+                historyWindow,
+                previewContextMessage,
+                assetContextMessage,
+                latestUserMessage: latestUserRequestMessage,
+                responseMode,
+              });
+              chatPayload = candidatePayload;
+              if (candidatePayload.clientMeta.estimatedBytes <= CHAT_REQUEST_TARGET_BYTES) {
+                break;
+              }
+            }
+          }
+
+          if (chatPayload.clientMeta.estimatedBytes > CHAT_REQUEST_TARGET_BYTES) {
+            const attachmentGuidance = latestUserRequestMessage.attachments?.length
+              ? " Try again with a smaller image or resend the request without the current image attachment."
+              : "";
+            throw new Error(
+              "This chat request is still too large after trimming older history. Try shortening the current app context or sending a smaller edit request."
+                + attachmentGuidance,
+            );
           }
 
           const response = await fetch("/api/chat", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              model: selectedModel,
-              messages: requestMessages.map((m) => ({
-                role: m.role,
-                content: m.content,
-                attachments:
-                  m.role === "user"
-                    ? m.attachments
-                        ?.filter(
-                          (
-                            attachment,
-                          ): attachment is {
-                            url: string;
-                            mimeType: string;
-                            data: string;
-                          } => Boolean(attachment.data),
-                        )
-                        .map((attachment) => ({
-                          mimeType: attachment.mimeType,
-                          data: attachment.data,
-                        }))
-                    : undefined,
-              })),
-            }),
+            body: JSON.stringify(chatPayload),
           });
 
-          if (!response.ok) throw new Error("Failed to get response");
+          if (!response.ok) {
+            throw new Error(await getResponseErrorMessage(response));
+          }
           if (!response.body) throw new Error("No response body");
           const modelUsed = response.headers.get("x-model-used");
           if (
@@ -1273,7 +1458,7 @@ export default function Chat() {
           const assistantMessage: Message = {
             id: assistantMessageId,
             role: "assistant",
-            content: "",
+            content: responseMode ? "Updating preview..." : "",
             type: "text",
             previewContext: activeAppsEditContext,
           };
@@ -1286,17 +1471,39 @@ export default function Chat() {
 
             const chunk = decoder.decode(value, { stream: true });
             assistantContent += chunk;
-
-            setMessages((prev) =>
-              prev.map((msg) =>
-                msg.id === assistantMessageId
-                  ? { ...msg, content: assistantContent }
-                  : msg,
-              ),
-            );
+            if (!responseMode) {
+              setMessages((prev) =>
+                prev.map((msg) =>
+                  msg.id === assistantMessageId
+                    ? { ...msg, content: assistantContent }
+                    : msg,
+                ),
+              );
+            }
           }
+          assistantContent += decoder.decode();
 
-          const responseAssetKeys = extractAssetKeysFromText(assistantContent);
+          const parsedPreviewEditResponse =
+            responseMode ? parsePreviewEditResponse(assistantContent) : null;
+          const previewArtifact = parsedPreviewEditResponse?.previewCodeBlock;
+          const visibleAssistantContent =
+            parsedPreviewEditResponse?.chatContent || assistantContent;
+
+          setMessages((prev) =>
+            prev.map((msg) =>
+              msg.id === assistantMessageId
+                ? {
+                    ...msg,
+                    content: visibleAssistantContent,
+                    ...(previewArtifact ? { previewArtifact } : {}),
+                  }
+                : msg,
+            ),
+          );
+
+          const responseAssetKeys = extractAssetKeysFromText(
+            previewArtifact?.code || assistantContent,
+          );
           const responseAssets: GeneratedAsset[] =
             activeAssets.length > 0
               ? activeAssets

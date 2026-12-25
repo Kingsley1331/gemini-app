@@ -8,6 +8,11 @@ export interface SharedAppAssetInput {
   mimeType: string;
   data?: string;
   url?: string;
+  storagePath?: string;
+  displayName?: string;
+  rolePrompt?: string;
+  sourceType?: "upload" | "generated" | "edited";
+  svgText?: string;
 }
 
 export interface SharedAppPublishInput {
@@ -16,6 +21,8 @@ export interface SharedAppPublishInput {
   code: string;
   language: string;
   hasGeneratedIcon: boolean;
+  icon192Base64?: string;
+  icon512Base64?: string;
   assets?: SharedAppAssetInput[];
 }
 
@@ -23,6 +30,20 @@ export interface SharedAppAssetRef {
   assetKey: string;
   mimeType: string;
   storagePath: string;
+  displayName?: string;
+  rolePrompt?: string;
+  sourceType?: "upload" | "generated" | "edited";
+  svgText?: string;
+}
+
+export interface DraftAppAssetRef extends SharedAppAssetRef {
+  updatedAt: number;
+}
+
+export interface DraftAppDoc {
+  id: string;
+  assets: DraftAppAssetRef[];
+  updatedAt: number;
 }
 
 export interface SharedAppDoc {
@@ -48,6 +69,11 @@ export interface SharedAppReadPayload {
   assets: Array<{
     assetKey: string;
     mimeType: string;
+    storagePath?: string;
+    displayName?: string;
+    rolePrompt?: string;
+    sourceType?: "upload" | "generated" | "edited";
+    svgText?: string;
   }>;
   icon192Url?: string;
   icon512Url?: string;
@@ -63,8 +89,16 @@ export function getSharedAppDocPath(id: string): string {
   return `apps/${id}`;
 }
 
+export function getDraftAppDocPath(id: string): string {
+  return `draft-apps/${id}`;
+}
+
 export function getSharedAssetStoragePath(id: string, assetKey: string): string {
   return `shared-apps/${id}/assets/${assetKey}`;
+}
+
+export function getDraftAssetStoragePath(id: string, assetKey: string): string {
+  return `draft-apps/${id}/assets/${assetKey}`;
 }
 
 export function getSharedIconStoragePath(id: string, size: 192 | 512): string {

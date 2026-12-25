@@ -6,6 +6,8 @@ import { getAllSavedApps, saveApp, type SavedApp } from "@/lib/saved-apps-idb";
 import { purgeLocalAppData } from "@/lib/local-app-cleanup";
 import { requestPersistentStorage, savePreviewToIDB } from "@/lib/preview-idb";
 import { loadAppBootstrapData, type AppBootstrapData } from "@/lib/app-bootstrap";
+import { isSvgMimeType, type AppAsset } from "@/lib/app-assets";
+import { ensureDraftAppAssets } from "@/lib/app-asset-drafts";
 import {
   cacheGeneratedPreviewIcons,
   createPwaPreviewId,
@@ -39,9 +41,108 @@ type GenerateIconResponse = {
   shareUrl?: string;
 };
 
+function persistPreviewDraftToLocalStorage(
+  id: string,
+  data: {
+    code?: string;
+    language?: string;
+    name?: string;
+    hasGeneratedIcon?: boolean;
+    iconVersion?: number;
+  },
+) {
+  try {
+    if (typeof data.code === "string") {
+      localStorage.setItem(`pwa-preview-${id}-code`, data.code);
+    }
+    if (typeof data.language === "string") {
+      localStorage.setItem(`pwa-preview-${id}-language`, data.language);
+    }
+    if (typeof data.name === "string") {
+      localStorage.setItem(`pwa-preview-${id}-name`, data.name);
+    }
+    if (typeof data.hasGeneratedIcon === "boolean") {
+      if (data.hasGeneratedIcon) {
+        localStorage.setItem(`pwa-preview-${id}-has-generated-icon`, "1");
+      } else {
+        localStorage.removeItem(`pwa-preview-${id}-has-generated-icon`);
+      }
+    }
+    if (typeof data.iconVersion === "number" && Number.isFinite(data.iconVersion)) {
+      localStorage.setItem(`pwa-preview-${id}-icon-version`, String(data.iconVersion));
+    } else if (data.hasGeneratedIcon === false) {
+      localStorage.removeItem(`pwa-preview-${id}-icon-version`);
+    }
+  } catch {
+    // best-effort; IDB and remote storage remain authoritative
+  }
+}
+
 function stripDataUrlPrefix(value?: string | null): string | null {
   if (!value) return null;
   return value.replace(/^data:[^,]+,/, "");
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  return await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result !== "string") {
+        reject(new Error("Unable to encode cloned asset."));
+        return;
+      }
+      resolve(stripDataUrlPrefix(reader.result) || "");
+    };
+    reader.onerror = () => reject(reader.error || new Error("Unable to encode cloned asset."));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function materializeCloneAsset(asset: AppBootstrapData["assets"][number], index: number): Promise<AppAsset> {
+  if (asset.data) {
+    return {
+      assetKey: asset.assetKey || `asset_${index + 1}`,
+      mimeType: asset.mimeType || "application/octet-stream",
+      data: asset.data,
+      url: asset.url,
+      displayName: asset.displayName,
+      rolePrompt: asset.rolePrompt,
+      sourceType: asset.sourceType,
+      svgText: asset.svgText,
+    };
+  }
+
+  if (!asset.url) {
+    return {
+      assetKey: asset.assetKey || `asset_${index + 1}`,
+      mimeType: asset.mimeType || "application/octet-stream",
+      url: "",
+      displayName: asset.displayName,
+      rolePrompt: asset.rolePrompt,
+      sourceType: asset.sourceType,
+      svgText: asset.svgText,
+    };
+  }
+
+  const response = await fetch(asset.url, { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(`Unable to copy asset "${asset.displayName || asset.assetKey || `asset_${index + 1}`}".`);
+  }
+
+  const blob = await response.blob();
+  const mimeType = blob.type || asset.mimeType || "application/octet-stream";
+  return {
+    assetKey: asset.assetKey || `asset_${index + 1}`,
+    mimeType,
+    data: await blobToBase64(blob),
+    url: asset.url,
+    displayName: asset.displayName,
+    rolePrompt: asset.rolePrompt,
+    sourceType: asset.sourceType,
+    svgText: isSvgMimeType(mimeType)
+      ? asset.svgText || (await blob.text())
+      : asset.svgText,
+  };
 }
 
 function getInitialCloneIconState(app: MergedApp) {
@@ -201,7 +302,7 @@ export default function AppsPage() {
 
   const handleEdit = (e: React.MouseEvent, appId: string) => {
     e.stopPropagation();
-    router.push(`/?editAppId=${encodeURIComponent(appId)}&origin=apps`);
+    router.push(`/studio?appId=${encodeURIComponent(appId)}`);
   };
 
   const resetCloneState = useCallback(() => {
@@ -281,11 +382,14 @@ export default function AppsPage() {
       const icon512b64 = stripDataUrlPrefix(data.iconDataUrls?.icon512);
       const iconVersion = Date.now();
       if (icon192b64) {
-        localStorage.setItem(`pwa-preview-${id}-icon192-b64`, icon192b64);
         setCloneIconBase64(icon192b64);
       }
-      localStorage.setItem(`pwa-preview-${id}-has-generated-icon`, "1");
-      localStorage.setItem(`pwa-preview-${id}-icon-version`, String(iconVersion));
+      localStorage.removeItem(`pwa-preview-${id}-icon192-b64`);
+      localStorage.removeItem(`pwa-preview-${id}-icon512-b64`);
+      persistPreviewDraftToLocalStorage(id, {
+        hasGeneratedIcon: true,
+        iconVersion,
+      });
       await cacheGeneratedPreviewIcons(id, { icon192b64, icon512b64, version: iconVersion });
       setCloneHasIcon(true);
       setCloneIconMode(nextMode);
@@ -361,12 +465,6 @@ export default function AppsPage() {
     const id = clonePreviewId;
     const name = cloneName.trim() || "My App";
     const timestamp = Date.now();
-    const assets = cloneSourceData.assets.map((asset, index) => ({
-      assetKey: asset.assetKey || `asset_${index + 1}`,
-      mimeType: asset.mimeType || "application/octet-stream",
-      data: asset.data,
-      url: asset.url,
-    }));
 
     setIsSavingClone(true);
     setCloneStatus("Saving clone...");
@@ -391,20 +489,24 @@ export default function AppsPage() {
         nextIconBase64 = (await applyIconResponse(id, copyData, "copied")) ?? nextIconBase64;
       }
 
-      localStorage.setItem(`pwa-preview-${id}-code`, cloneSourceData.code);
-      localStorage.setItem(`pwa-preview-${id}-language`, cloneSourceData.language);
-      localStorage.setItem(`pwa-preview-${id}-name`, name);
-      if (cloneHasIcon) {
-        localStorage.setItem(`pwa-preview-${id}-has-generated-icon`, "1");
-        if (!localStorage.getItem(`pwa-preview-${id}-icon-version`)) {
-          localStorage.setItem(`pwa-preview-${id}-icon-version`, String(Date.now()));
-        }
-      } else {
-        localStorage.removeItem(`pwa-preview-${id}-has-generated-icon`);
-        localStorage.removeItem(`pwa-preview-${id}-icon-version`);
-      }
+      setCloneStatus("Copying assets...");
+      const assets = await Promise.all(
+        cloneSourceData.assets.map((asset, index) => materializeCloneAsset(asset, index)),
+      );
+      setCloneStatus("Uploading assets...");
+      const preparedAssets = await ensureDraftAppAssets(id, assets);
 
-      await persistPwaPreviewAssets(id, assets);
+      persistPreviewDraftToLocalStorage(id, {
+        code: cloneSourceData.code,
+        language: cloneSourceData.language,
+        name,
+        hasGeneratedIcon: cloneHasIcon,
+        iconVersion: cloneHasIcon
+          ? Number(localStorage.getItem(`pwa-preview-${id}-icon-version`)) || Date.now()
+          : undefined,
+      });
+
+      await persistPwaPreviewAssets(id, preparedAssets);
       savePreviewToIDB({
         id,
         standaloneHTML: "",
@@ -436,7 +538,16 @@ export default function AppsPage() {
           code: cloneSourceData.code,
           language: cloneSourceData.language,
           hasGeneratedIcon: cloneHasIcon,
-          assets,
+          assets: preparedAssets.map((asset, index) => ({
+            assetKey: asset.assetKey || `asset_${index + 1}`,
+            mimeType: asset.mimeType || "application/octet-stream",
+            url: asset.url,
+            storagePath: asset.storagePath,
+            displayName: asset.displayName,
+            rolePrompt: asset.rolePrompt,
+            sourceType: asset.sourceType,
+            svgText: asset.svgText,
+          })),
         }),
       });
       const publishData = (await publishResp.json().catch(() => ({}))) as GenerateIconResponse;

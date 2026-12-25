@@ -5,11 +5,21 @@ export type StoredPreviewAsset = {
   mimeType: string;
   data?: string;
   url?: string;
+  storagePath?: string;
+  displayName?: string;
+  rolePrompt?: string;
+  sourceType?: "upload" | "generated" | "edited";
+  svgText?: string;
 };
 
 type StoredPreviewAssetRecord = {
   assetKey: string;
   mimeType: string;
+  storagePath?: string;
+  displayName?: string;
+  rolePrompt?: string;
+  sourceType?: "upload" | "generated" | "edited";
+  svgText?: string;
 };
 
 type PreviewAssetInput = {
@@ -17,6 +27,11 @@ type PreviewAssetInput = {
   mimeType?: string;
   data?: string;
   url?: string;
+  storagePath?: string;
+  displayName?: string;
+  rolePrompt?: string;
+  sourceType?: "upload" | "generated" | "edited";
+  svgText?: string;
 };
 
 const SW_CACHE_NAME = "preview-pwa-v5";
@@ -99,10 +114,20 @@ export async function persistPwaPreviewAssets(
     mimeType: asset.mimeType || "image/png",
     data: asset.data || "",
     url: asset.url || "",
+    storagePath: asset.storagePath || "",
+    displayName: asset.displayName || "",
+    rolePrompt: asset.rolePrompt || "",
+    sourceType: asset.sourceType,
+    svgText: asset.svgText || "",
   }));
   const lightweightRecords: StoredPreviewAssetRecord[] = normalized.map((asset) => ({
     assetKey: asset.assetKey,
     mimeType: asset.mimeType,
+    storagePath: asset.storagePath || undefined,
+    displayName: asset.displayName || undefined,
+    rolePrompt: asset.rolePrompt || undefined,
+    sourceType: asset.sourceType,
+    svgText: asset.svgText || undefined,
   }));
 
   try {

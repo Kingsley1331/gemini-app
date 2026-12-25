@@ -7,12 +7,42 @@ import {
 import OpenAI from "openai";
 import Anthropic from "@anthropic-ai/sdk";
 import { NextResponse } from "next/server";
+import { DEFAULT_CHAT_MODEL_ID } from "@/lib/chat-models";
+import {
+  componentEditResponseFormatInstruction,
+  previewEditResponseFormatInstruction,
+} from "@/lib/preview-edit-response";
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 type Provider = "gemini" | "openai" | "anthropic";
+const MAX_CHAT_REQUEST_SIZE_BYTES = 4_500_000;
+const LARGE_CHAT_REQUEST_WARNING_BYTES = 3_500_000;
+
+interface ChatRequestClientMeta {
+  estimatedBytes?: number;
+  trimmedHistory?: boolean;
+  droppedHistoryCount?: number;
+  historyWindow?: number | null;
+  hasCurrentTurnAttachment?: boolean;
+  hasPreviewContext?: boolean;
+  hasAssetContext?: boolean;
+}
+
+interface ChatRequestBody {
+  messages?: unknown;
+  model?: unknown;
+  systemInstruction?: unknown;
+  responseMode?: unknown;
+  clientMeta?: ChatRequestClientMeta;
+}
+
+type ChatResponseMode =
+  | "default"
+  | "preview_edit_compact"
+  | "component_edit_compact";
 
 function getProvider(modelId: string): Provider {
   if (modelId.startsWith("gemini-")) return "gemini";
@@ -42,15 +72,39 @@ function isTransientUpstreamError(error: unknown): boolean {
   return /high demand|try again later|temporar|rate limit/i.test(error.message);
 }
 
+function isPayloadTooLargeError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return /payload too large|request entity too large|function_payload_too_large/i.test(
+    error.message,
+  );
+}
+
+function estimateRequestBodyBytes(payload: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(payload)).length;
+}
+
+function countInlineAttachments(messages: ChatMessage[]): number {
+  return messages.reduce(
+    (total, message) => total + (message.attachments?.length || 0),
+    0,
+  );
+}
+
 function getGeminiModelOrder(modelId: string): string[] {
-  if (modelId === "gemini-3.1-pro-preview") {
-    return ["gemini-3.1-pro-preview", "gemini-3-pro-preview", "gemini-2.0-flash"];
+  if (modelId === "gemini-4-carbon") {
+    return ["gemini-4-carbon", "gemini-4-neon", "gemini-helium"];
   }
-  if (modelId === "gemini-3-pro-preview") {
-    return ["gemini-3-pro-preview", "gemini-3-flash-preview", "gemini-2.0-flash"];
+  if (modelId === "gemini-4-neon") {
+    return ["gemini-4-neon", "gemini-helium", "gemini-3.5-flash-lite"];
+  }
+  if (modelId === "gemini-helium") {
+    return ["gemini-helium", "gemini-3.5-flash-lite"];
+  }
+  if (modelId === "gemini-3.1-pro-preview") {
+    return ["gemini-3.1-pro-preview", "gemini-helium", "gemini-3.5-flash-lite"];
   }
   if (modelId === "gemini-3-flash-preview") {
-    return ["gemini-3-flash-preview", "gemini-2.0-flash"];
+    return ["gemini-3-flash-preview", "gemini-3.5-flash-lite"];
   }
   return [modelId];
 }
@@ -193,6 +247,10 @@ Your code blocks tagged as html, jsx, or tsx are rendered as LIVE PREVIEWS insid
     - When the user asks to change a specific part of the code, ONLY change that part.
     - Do NOT refactor, optimize, or rewrite other parts of the code unless explicitly asked.
     - Preserve existing variable names, logic, and structure in unchanged areas.
+    - If the conversation includes current app code/context, treat the preview as the primary artifact to update.
+    - In edit mode, immediately return the updated runnable code in a single previewable code block instead of asking whether the user wants the full file.
+    - Do NOT say things like "I can also give you the full updated HTML file" or ask permission to provide the updated code.
+    - Keep any explanation before or after the code block to 1-2 short sentences unless the user explicitly asks for more detail.
     - If you must make changes to make the code work, explain why.
 
 11. LATEX IN CODE: If you need to display LaTeX/math formulas inside JSX code blocks, NEVER put raw LaTeX directly in JSX text because curly braces and backslashes will break Babel parsing. Instead, store the formula in a JavaScript string variable first, then render it:
@@ -208,7 +266,45 @@ Your code blocks tagged as html, jsx, or tsx are rendered as LIVE PREVIEWS insid
    - Use only the placeholder asset identifiers provided in the prompt (for example __ASSET_character_primary__) as image sources in output code.
    - For canvas games, preload images and only call drawImage after each asset has finished loading.
 
+13. CANVAS COLLIDER REGISTRY:
+   - If you generate a canvas game/app with gameplay collisions, hitboxes, hurtboxes, tappable gameplay entities, or physics-style overlap checks, you MUST maintain window.__studioColliderRegistry so Studio can visualize the real colliders.
+   - Keep the registry updated whenever entity positions, sizes, or hitboxes change. Updating it once per animation frame is acceptable.
+   - Prefer stable entity IDs and stable canvas IDs so Studio can match runtime entities across frames.
+   - Use canvas-space coordinates unless you have a strong reason to publish screen-space rectangles.
+   - Visual draw bounds and gameplay collision bounds may differ. When they differ, publish both.
+   - Use this shape:
+     window.__studioColliderRegistry = {
+       entries: [
+         {
+           id: "player-bird",
+           targetId: "optional-studio-target-id",
+           canvasId: "game-canvas",
+           kind: "sprite",
+           label: "Player Bird",
+           assetKey: "character_primary",
+           canvasOperation: "drawImage",
+           coordinateSpace: "canvas",
+           bounds: { left: 120, top: 220, width: 64, height: 64 },
+           collisionBounds: { left: 128, top: 228, width: 48, height: 44 },
+           sourceHints: ["player", "bird"],
+         },
+       ],
+     };
+   - For non-colliding decorative canvas elements, omit collisionBounds instead of inventing one.
+   - When editing existing canvas gameplay code, preserve and update any existing window.__studioColliderRegistry logic unless the user explicitly asks to remove or redesign it.
+
 When writing mathematical formulas in regular chat (not code), use LaTeX notation with single dollar signs for inline math (e.g. $E=mc^2$) and double dollar signs for block math (e.g. $$a^2 + b^2 = c^2$$). You may receive input transcribed from voice; if so, maintain a helpful and conversational tone.`;
+
+function getSystemInstructionForMode(responseMode: ChatResponseMode): string {
+  if (responseMode === "preview_edit_compact") {
+    return `${defaultSystemInstruction}\n\n${previewEditResponseFormatInstruction}`;
+  }
+  if (responseMode === "component_edit_compact") {
+    return `${defaultSystemInstruction}\n\n${componentEditResponseFormatInstruction}`;
+  }
+
+  return defaultSystemInstruction;
+}
 
 // ---------------------------------------------------------------------------
 // Provider-specific streaming handlers
@@ -522,7 +618,9 @@ async function streamAnthropic(
 
         const response = await anthropic.messages.create({
           model: modelId,
-          max_tokens: 8192,
+          // Thinking tokens count toward this limit on current Claude models, so
+          // a low cap can cut off generated code. 64K is Haiku 4.5's maximum.
+          max_tokens: 64000,
           system: systemInstructionText,
           messages: anthropicMessages,
           stream: true,
@@ -568,26 +666,77 @@ async function streamAnthropic(
 
 export async function POST(req: Request) {
   try {
-    const {
-      messages,
-      model: userModel,
-      systemInstruction: customSystemInstruction,
-    } = await req.json();
-    const normalizedMessages = normalizeIncomingMessages(messages);
-    if (normalizedMessages.length === 0) {
+    const requestBody = (await req.json()) as ChatRequestBody;
+    if (!requestBody || typeof requestBody !== "object") {
       return NextResponse.json(
         {
           error: "Chat Error",
-          details: "No valid user message found in request history.",
+          details: "Invalid chat request body.",
         },
         { status: 400 },
       );
     }
 
-    const modelId = userModel || "gemini-3.1-pro-preview";
+    const {
+      messages,
+      model: userModel,
+      systemInstruction: customSystemInstruction,
+      responseMode,
+      clientMeta,
+    } = requestBody;
+    const estimatedBodyBytes = estimateRequestBodyBytes(requestBody);
+    if (estimatedBodyBytes > MAX_CHAT_REQUEST_SIZE_BYTES) {
+      return NextResponse.json(
+        {
+          error: "Chat Error",
+          details:
+            "The chat request was too large to process. Reduce attached images, trim the request context, or retry with a shorter edit request.",
+        },
+        { status: 413 },
+      );
+    }
+
+    const normalizedMessages = normalizeIncomingMessages(messages);
+    const inlineAttachmentCount = countInlineAttachments(normalizedMessages);
+    if (
+      estimatedBodyBytes >= LARGE_CHAT_REQUEST_WARNING_BYTES ||
+      inlineAttachmentCount > 0 ||
+      clientMeta?.trimmedHistory
+    ) {
+      console.warn("Large chat request received", {
+        estimatedBodyBytes,
+        normalizedMessageCount: normalizedMessages.length,
+        inlineAttachmentCount,
+        clientMeta,
+      });
+    }
+
+    if (normalizedMessages.length === 0) {
+      return NextResponse.json(
+        {
+          error: "Chat Error",
+          details:
+            "No valid user message found in request history after preprocessing. Retry with a shorter request or re-send the latest edit prompt.",
+        },
+        { status: 400 },
+      );
+    }
+
+    const modelId =
+      typeof userModel === "string" && userModel
+        ? userModel
+        : DEFAULT_CHAT_MODEL_ID;
     const provider = getProvider(modelId);
+    const effectiveResponseMode: ChatResponseMode =
+      responseMode === "preview_edit_compact"
+        ? "preview_edit_compact"
+        : responseMode === "component_edit_compact"
+          ? "component_edit_compact"
+          : "default";
     const systemInstructionText =
-      customSystemInstruction || defaultSystemInstruction;
+      typeof customSystemInstruction === "string" && customSystemInstruction
+        ? customSystemInstruction
+        : getSystemInstructionForMode(effectiveResponseMode);
 
     let streamResult: StreamResult;
 
@@ -624,11 +773,29 @@ export async function POST(req: Request) {
       },
     });
   } catch (error: unknown) {
+    if (error instanceof SyntaxError) {
+      return NextResponse.json(
+        {
+          error: "Chat Error",
+          details: "Invalid JSON in chat request body.",
+        },
+        { status: 400 },
+      );
+    }
+
     const message = error instanceof Error ? error.message : "Unknown error";
     const upstreamStatus = getUpstreamStatusCode(error);
-    const status = isTransientUpstreamError(error) ? 503 : upstreamStatus ?? 500;
+    const payloadTooLarge = isPayloadTooLargeError(error) || upstreamStatus === 413;
+    const status = payloadTooLarge
+      ? 413
+      : isTransientUpstreamError(error)
+        ? 503
+        : upstreamStatus ?? 500;
+    const details = payloadTooLarge
+      ? "The chat request was too large. Reduce attached images, shorten the edit request, or retry after trimming prior context."
+      : message;
     return NextResponse.json(
-      { error: "Chat Error", details: message },
+      { error: "Chat Error", details },
       { status },
     );
   }
