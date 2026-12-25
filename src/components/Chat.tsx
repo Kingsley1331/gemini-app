@@ -1209,6 +1209,7 @@ export default function Chat() {
               prompt,
               outputMimeType: wantsTransparentBackground ? "image/png" : undefined,
               backgroundMode: wantsTransparentBackground ? "transparent" : "original",
+              pro: true,
             }),
           });
 
@@ -1256,6 +1257,7 @@ export default function Chat() {
                           backgroundMode: useTransparentBackground
                             ? "transparent"
                             : "original",
+                          pro: true,
                         }),
                       });
                       const data = await response.json();
