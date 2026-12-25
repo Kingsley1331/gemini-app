@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { normalizeThemeColor } from "@/lib/app-shell";
 import { getGeneratedIcon } from "@/lib/generated-icon-store";
 import { getGeneratedIconBlobUrl } from "@/lib/generated-icon-blob";
 import { hasFirebaseAdminConfig } from "@/lib/firebase-admin";
@@ -12,6 +13,8 @@ export async function GET(
   const { id } = await params;
   const { searchParams } = new URL(request.url);
   const name = searchParams.get("name") || "My App";
+  const isGame = searchParams.get("type") === "game";
+  const theme = normalizeThemeColor(searchParams.get("theme"));
   const version = searchParams.get("v") || "";
   const iconVersionSuffix = version ? `&v=${encodeURIComponent(version)}` : "";
 
@@ -63,9 +66,10 @@ export async function GET(
     description: `${name} — built with Gemini`,
     start_url: `/preview/${id}`,
     scope: `/preview/${id}`,
-    display: "standalone" as const,
-    background_color: "#ffffff",
-    theme_color: "#18181b",
+    // Browsers that don't support fullscreen fall back to standalone.
+    display: isGame ? "fullscreen" : "standalone",
+    background_color: theme ?? "#ffffff",
+    theme_color: theme ?? "#18181b",
     orientation: "any",
     icons,
   };

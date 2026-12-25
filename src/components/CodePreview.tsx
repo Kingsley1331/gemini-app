@@ -34,6 +34,8 @@ import {
   Plus,
   Pause,
   Sparkles,
+  Monitor,
+  Smartphone,
 } from "lucide-react";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { vscDarkPlus } from "react-syntax-highlighter/dist/esm/styles/prism";
@@ -49,7 +51,9 @@ import {
   ensureDraftAppAssets,
   uploadDraftAppAsset,
 } from "@/lib/app-asset-drafts";
+import { REACT_APP_CSS, getAppViewportTag, wrapHtmlApp } from "@/lib/app-shell";
 import { DEFAULT_CHAT_MODEL_ID } from "@/lib/chat-models";
+import { escapeJsxMath } from "@/lib/jsx-math";
 import { savePreviewToIDB, requestPersistentStorage } from "@/lib/preview-idb";
 import { saveApp } from "@/lib/saved-apps-idb";
 import {
@@ -106,6 +110,9 @@ interface CodePreviewProps {
 const EMPTY_PREVIEW_ASSETS: AppAsset[] = [];
 const STUDIO_DRAFT_STORAGE_PREFIX = "studio-draft:";
 const ASSET_FILE_ACCEPT = "image/*,.svg";
+const PHONE_PREVIEW_WIDTH = 390;
+const PHONE_PREVIEW_HEIGHT = 844;
+const PHONE_PREVIEW_MARGIN = 12;
 
 function persistPreviewDraftToLocalStorage(
   id: string,
@@ -608,6 +615,9 @@ export default function CodePreview({
     getSafeActiveTab(persistedUiState?.activeTab, isStudioPage, language),
   );
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [previewDevice, setPreviewDevice] = useState<"desktop" | "phone">("desktop");
+  const [phonePreviewScale, setPhonePreviewScale] = useState(1);
+  const isPhonePreview = previewDevice === "phone";
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isGeneratingPwaIcon, setIsGeneratingPwaIcon] = useState(false);
@@ -1820,6 +1830,25 @@ export default function CodePreview({
     }
   }, [code, editUi.selectedTarget, updateEditUiState]);
 
+  // Shrink the phone preview when the preview area is smaller than a phone.
+  useEffect(() => {
+    const surface = previewSurfaceRef.current;
+    if (!surface || !isPhonePreview || activeTab !== "preview") return;
+
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      const margins = PHONE_PREVIEW_MARGIN * 2;
+      const scale = Math.min(
+        1,
+        (width - margins) / PHONE_PREVIEW_WIDTH,
+        (height - margins) / PHONE_PREVIEW_HEIGHT,
+      );
+      setPhonePreviewScale(Math.max(scale, 0.2));
+    });
+    observer.observe(surface);
+    return () => observer.disconnect();
+  }, [activeTab, isPhonePreview]);
+
   const postPreviewBridgeControl = useCallback(() => {
     const frameWindow = iframeRef.current?.contentWindow;
     if (!frameWindow) return;
@@ -2211,7 +2240,7 @@ export default function CodePreview({
     const folder = zip.folder(safeName)!;
 
     if (dlLanguage === "html") {
-      folder.file("index.html", code);
+      folder.file("index.html", wrapHtmlApp(code));
     } else {
       const ext =
         dlLanguage === "tsx" || dlLanguage === "typescript" ? "tsx" : "jsx";
@@ -2294,7 +2323,7 @@ export default function CodePreview({
         '<html lang="en">',
         "  <head>",
         '    <meta charset="UTF-8" />',
-        '    <meta name="viewport" content="width=device-width, initial-scale=1.0" />',
+        `    ${getAppViewportTag(code)}`,
         "    <title>My App</title>",
         '    <script src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>',
         '    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>',
@@ -2309,15 +2338,7 @@ export default function CodePreview({
         "        ]",
         "      });",
         "    </script>",
-        "    <style>",
-        "      body {",
-        "        margin: 0;",
-        '        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;',
-        "        background-color: white;",
-        "        color: #18181b;",
-        "      }",
-        "      #root { padding: 0; min-height: 100vh; }",
-        "    </style>",
+        `    <style>${REACT_APP_CSS}</style>`,
         "  </head>",
         "  <body>",
         '    <div id="root"></div>',
@@ -2349,7 +2370,7 @@ export default function CodePreview({
         "          const { size = 24, color = 'currentColor', strokeWidth = 2, className, style, ...rest } = props || {};",
         "          if (!__iconHtmlCache[kebabName]) {",
         "            try {",
-        "              const iconDef = window.lucide?.icons?.[kebabName];",
+        "              const iconDef = window.lucide?.icons?.[displayName] || window.lucide?.icons?.[kebabName];",
         "              if (iconDef && window.lucide?.createElement) {",
         "                const svgEl = window.lucide.createElement(iconDef);",
         "                __iconHtmlCache[kebabName] = svgEl.innerHTML;",
@@ -5230,18 +5251,8 @@ ${studioCanvasInstrumentationScript}
       <\/script>
     `;
     const injectStudioBootstrapIntoHtml = (rawHtml: string): string => {
-      const html = rawHtml.trim();
       const bootstrap = `${studioPreviewPauseStyle}${studioPreviewPauseBootstrapScript}${studioPreviewHtmlEditBridgeScript}`;
-      if (!/<html[\s>]/i.test(html)) {
-        return `<!DOCTYPE html><html><head><meta charset="UTF-8" />${bootstrap}</head><body>${html}</body></html>`;
-      }
-      if (/<\/head>/i.test(html)) {
-        return html.replace(/<\/head>/i, `${bootstrap}</head>`);
-      }
-      if (/<body[^>]*>/i.test(html)) {
-        return html.replace(/<body([^>]*)>/i, `<body$1>${bootstrap}`);
-      }
-      return `${bootstrap}${html}`;
+      return wrapHtmlApp(rawHtml.trim(), bootstrap);
     };
 
     let content = "";
@@ -5322,32 +5333,7 @@ ${studioCanvasInstrumentationScript}
           ? `\nconst App = ${defaultExportName};\n`
           : "");
 
-      // Escape LaTeX math in JSX so Babel doesn't interpret $...$ content as expressions
-      const escapeLatex = (src: string): string => {
-        // Replace block math $$...$$ with {"$$...$$"} (double dollar is never valid JS)
-        src = src.replace(
-          /\$\$([\s\S]*?)\$\$/g,
-          (_m: string, inner: string) => {
-            const escaped = inner
-              .replace(/\\/g, "\\\\")
-              .replace(/"/g, '\\"')
-              .replace(/\n/g, "\\n");
-            return '{"$$' + escaped + '$$"}';
-          },
-        );
-        // Replace inline math $...$ that contains LaTeX-like chars (\, ^, _, or is a single letter)
-        src = src.replace(/\$([^$\n]+?)\$/g, (_m: string, inner: string) => {
-          // Only escape if it looks like LaTeX (contains \, ^, _, or is a single letter variable like A, B, x)
-          if (/[\\^_]/.test(inner) || /^[A-Za-z]$/.test(inner)) {
-            const escaped = inner.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-            return '{"$' + escaped + '$"}';
-          }
-          return _m; // leave non-LaTeX dollar expressions alone
-        });
-        return src;
-      };
-
-      const finalCode = escapeLatex(cleanedCode);
+      const finalCode = escapeJsxMath(cleanedCode);
       const externalImportPreamble = buildExternalImportPreamble(
         codeWithResolvedFallbacks,
       );
@@ -5358,6 +5344,7 @@ ${studioCanvasInstrumentationScript}
         <html>
           <head>
             <meta charset="UTF-8" />
+            ${getAppViewportTag(codeWithResolvedFallbacks)}
             <script src="https://unpkg.com/@babel/standalone@7/babel.min.js"><\/script>
             <script src="https://unpkg.com/react@18/umd/react.development.js"><\/script>
             <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"><\/script>
@@ -5374,19 +5361,7 @@ ${studioCanvasInstrumentationScript}
                 ]
               });
             <\/script>
-            <style>
-              body { 
-                margin: 0; 
-                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; 
-                background-color: white;
-                color: #18181b;
-              }
-              #root { padding: 0; min-height: 100vh; }
-              ::-webkit-scrollbar { width: 8px; }
-              ::-webkit-scrollbar-track { background: #f1f1f1; }
-              ::-webkit-scrollbar-thumb { background: #888; border-radius: 4px; }
-              ::-webkit-scrollbar-thumb:hover { background: #555; }
-            </style>
+            <style>${REACT_APP_CSS}</style>
           </head>
           <body>
             <div id="root"></div>
@@ -6091,7 +6066,7 @@ ${studioCanvasInstrumentationScript}
                   // Cache the SVG inner HTML on first use
                   if (!__iconHtmlCache[kebabName]) {
                     try {
-                      const iconDef = window.lucide?.icons?.[kebabName];
+                      const iconDef = window.lucide?.icons?.[displayName] || window.lucide?.icons?.[kebabName];
                       if (iconDef && window.lucide?.createElement) {
                         const svgEl = window.lucide.createElement(iconDef);
                         __iconHtmlCache[kebabName] = svgEl.innerHTML;
@@ -6296,6 +6271,11 @@ ${studioCanvasInstrumentationScript}
 
         const iframeBounds = iframeRef.current?.getBoundingClientRect();
         const surfaceBounds = previewSurfaceRef.current?.getBoundingClientRect();
+        // Differs from 1 when the phone preview is scaled down to fit.
+        const iframeScale =
+          iframeBounds && iframeRef.current?.offsetWidth
+            ? iframeBounds.width / iframeRef.current.offsetWidth
+            : 1;
         const paletteWidth = 248;
         const paletteHeight = 232;
 
@@ -6315,11 +6295,11 @@ ${studioCanvasInstrumentationScript}
           color: getInitialCanvasPaletteColor(target),
           applyMode: getCanvasPaletteDefaultMode(target),
           left: Math.min(
-            Math.max(12, iframeBounds.left - surfaceBounds.left + clientX + 12),
+            Math.max(12, iframeBounds.left - surfaceBounds.left + clientX * iframeScale + 12),
             Math.max(12, surfaceBounds.width - paletteWidth),
           ),
           top: Math.min(
-            Math.max(12, iframeBounds.top - surfaceBounds.top + clientY + 12),
+            Math.max(12, iframeBounds.top - surfaceBounds.top + clientY * iframeScale + 12),
             Math.max(12, surfaceBounds.height - paletteHeight),
           ),
         });
@@ -6447,6 +6427,39 @@ ${studioCanvasInstrumentationScript}
         </div>
 
         <div className="flex flex-wrap items-center gap-1 sm:gap-2">
+          {activeTab === "preview" ? (
+            <div
+              className="flex rounded-lg bg-zinc-200 p-0.5 dark:bg-zinc-800"
+              role="group"
+              aria-label="Preview size"
+            >
+              {(
+                [
+                  ["phone", "Phone", Smartphone],
+                  ["desktop", "Desktop", Monitor],
+                ] as const
+              ).map(([device, label, Icon]) => (
+                <button
+                  key={device}
+                  type="button"
+                  onClick={() => {
+                    setCanvasColorPalette(null);
+                    setPreviewDevice(device);
+                  }}
+                  className={`flex h-8 w-8 items-center justify-center rounded-md transition-all ${
+                    previewDevice === device
+                      ? "bg-white text-zinc-900 shadow-sm dark:bg-zinc-700 dark:text-zinc-100"
+                      : "text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300"
+                  }`}
+                  title={`${label} preview`}
+                  aria-label={`${label} preview`}
+                  aria-pressed={previewDevice === device}
+                >
+                  <Icon className="h-4 w-4" />
+                </button>
+              ))}
+            </div>
+          ) : null}
           {pathname !== "/studio" ? (
             <button
               onClick={handleOpenInStudio}
@@ -6994,13 +7007,40 @@ ${studioCanvasInstrumentationScript}
                   </div>
                 </div>
               ) : null}
-              <iframe
-                ref={iframeRef}
-                className="h-full w-full border-none bg-white"
-                sandbox="allow-scripts allow-modals allow-forms allow-popups allow-same-origin"
-                title="Code Preview"
-                onLoad={postPreviewBridgeControl}
-              />
+              <div
+                className={
+                  isPhonePreview
+                    ? "absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-2xl shadow-xl ring-1 ring-zinc-300 dark:ring-zinc-700"
+                    : "h-full w-full"
+                }
+                style={
+                  isPhonePreview
+                    ? {
+                        width: PHONE_PREVIEW_WIDTH * phonePreviewScale,
+                        height: PHONE_PREVIEW_HEIGHT * phonePreviewScale,
+                      }
+                    : undefined
+                }
+              >
+                <iframe
+                  ref={iframeRef}
+                  className={`border-none bg-white ${isPhonePreview ? "block" : "h-full w-full"}`}
+                  style={
+                    isPhonePreview
+                      ? {
+                          width: PHONE_PREVIEW_WIDTH,
+                          height: PHONE_PREVIEW_HEIGHT,
+                          maxWidth: "none",
+                          transform: `scale(${phonePreviewScale})`,
+                          transformOrigin: "top left",
+                        }
+                      : undefined
+                  }
+                  sandbox="allow-scripts allow-modals allow-forms allow-popups allow-same-origin"
+                  title="Code Preview"
+                  onLoad={postPreviewBridgeControl}
+                />
+              </div>
             </div>
             {editUi.isEnabled && editUi.activePanel === "code" ? (
               <aside

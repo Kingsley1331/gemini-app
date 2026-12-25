@@ -7,6 +7,16 @@ import {
   getPreviewFromIDB,
   requestPersistentStorage,
 } from "@/lib/preview-idb";
+import {
+  REACT_APP_CSS,
+  getAppViewportTag,
+  handlesSafeAreas,
+  parseAppMeta,
+  wrapHtmlApp,
+  type AppMeta,
+} from "@/lib/app-shell";
+import { escapeJsxMath } from "@/lib/jsx-math";
+import PreviewBar from "./PreviewBar";
 
 const SW_CACHE_NAME = "preview-pwa-v6";
 
@@ -77,6 +87,34 @@ function getInstallHelpMessage(): string {
     return "Open your browser menu and tap Add to Home screen or Install app.";
   }
   return "Open your browser menu and choose Install app or Add to Home screen.";
+}
+
+/** True when opened from the home screen or desktop as an installed app. */
+function isRunningAsInstalledApp(): boolean {
+  const isStandalone =
+    window.matchMedia("(display-mode: standalone)").matches ||
+    Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
+  // Installed games use fullscreen. A normal tab also matches it while the
+  // Fullscreen API is active, so exclude that case.
+  const isFullscreenApp =
+    window.matchMedia("(display-mode: fullscreen)").matches &&
+    !document.fullscreenElement;
+  return isStandalone || isFullscreenApp;
+}
+
+function buildManifestUrl(
+  id: string,
+  name: string,
+  hasGeneratedIcon: boolean,
+  iconVersion: number,
+  meta: AppMeta,
+): string {
+  const params = new URLSearchParams({ name });
+  if (hasGeneratedIcon) params.set("generated", "1");
+  if (iconVersion) params.set("v", String(iconVersion));
+  if (meta.type === "game") params.set("type", meta.type);
+  if (meta.theme) params.set("theme", meta.theme);
+  return `/preview/${id}/manifest.json?${params.toString()}`;
 }
 
 function buildPreviewAssetUrl(id: string, assetKey: string): string {
@@ -316,7 +354,18 @@ export default function PreviewClient() {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [deferredInstallPrompt, setDeferredInstallPrompt] =
     useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState(false);
+  const safeAreaProbeRef = useRef<HTMLDivElement>(null);
+  // This component only renders in the browser, so window is available here.
+  const [isInstalled, setIsInstalled] = useState(isRunningAsInstalledApp);
+  const [isFullScreen, setIsFullScreen] = useState(false);
+  const [isBarHidden, setIsBarHidden] = useState(() => {
+    try {
+      return sessionStorage.getItem(`preview-bar-hidden-${id}`) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const isBarVisible = !isInstalled && !isFullScreen && !isBarHidden;
   const [isInstalling, setIsInstalling] = useState(false);
   const [isRefreshingInstallCache, setIsRefreshingInstallCache] = useState(false);
   const [refreshInstallStatus, setRefreshInstallStatus] = useState<string | null>(null);
@@ -327,6 +376,12 @@ export default function PreviewClient() {
   // Try localStorage first (synchronous). If empty, we'll check IndexedDB.
   const localData = id ? readPreviewData(id) : null;
   const [previewData, setPreviewData] = useState<PreviewData | null>(localData);
+  const previewCode = previewData?.code ?? "";
+  const appMeta = useMemo(() => parseAppMeta(previewCode), [previewCode]);
+  const appHandlesSafeAreas = useMemo(
+    () => handlesSafeAreas(previewCode),
+    [previewCode],
+  );
   const [idbChecked, setIdbChecked] = useState(!!localData);
   const [remoteUnavailable, setRemoteUnavailable] = useState(false);
   const iconVersion = useMemo(() => {
@@ -658,7 +713,7 @@ export default function PreviewClient() {
       el.content = content;
     };
 
-    setMeta("theme-color", "#ffffff");
+    setMeta("theme-color", appMeta.theme ?? "#ffffff");
     setMeta("apple-mobile-web-app-capable", "yes");
     setMeta("apple-mobile-web-app-status-bar-style", "default");
     setMeta("apple-mobile-web-app-title", name);
@@ -672,11 +727,13 @@ export default function PreviewClient() {
       manifestLink.rel = "manifest";
       document.head.appendChild(manifestLink);
     }
-    const manifestUrl = `/preview/${id}/manifest.json?name=${encodeURIComponent(name)}${
-      hasGeneratedIcon ? "&generated=1" : ""
-    }${
-      iconVersion ? `&v=${iconVersion}` : ""
-    }`;
+    const manifestUrl = buildManifestUrl(
+      id,
+      name,
+      hasGeneratedIcon,
+      iconVersion,
+      appMeta,
+    );
     manifestLink.href = manifestUrl;
 
     // Apple touch icon
@@ -735,15 +792,50 @@ export default function PreviewClient() {
           : "/icons/icon-512.png",
       ], previewAssets, code, language, hasGeneratedIcon);
     });
-  }, [hasGeneratedIcon, icon192Href, iconVersion, id, previewData]);
+  }, [appMeta, hasGeneratedIcon, icon192Href, iconVersion, id, previewData]);
+
+  // env(safe-area-inset-*) isn't reliably available inside iframes, so measure
+  // it here and pass the values to the app as CSS variables.
+  const syncSafeAreas = useCallback(() => {
+    const appRoot = iframeRef.current?.contentDocument?.documentElement;
+    const probe = safeAreaProbeRef.current;
+    if (!appRoot || !probe || !appHandlesSafeAreas) return;
+
+    const insets = window.getComputedStyle(probe);
+    appRoot.style.setProperty("--safe-top", isBarVisible ? "0px" : insets.paddingTop);
+    appRoot.style.setProperty("--safe-right", insets.paddingRight);
+    appRoot.style.setProperty("--safe-bottom", insets.paddingBottom);
+    appRoot.style.setProperty("--safe-left", insets.paddingLeft);
+  }, [appHandlesSafeAreas, isBarVisible]);
 
   useEffect(() => {
-    const displayModeStandalone = window.matchMedia("(display-mode: standalone)").matches;
-    const iosStandalone = "standalone" in navigator && (navigator as Navigator & { standalone?: boolean }).standalone;
-    if (displayModeStandalone || iosStandalone) {
-      setIsInstalled(true);
-    }
+    syncSafeAreas();
+    window.addEventListener("resize", syncSafeAreas);
+    return () => window.removeEventListener("resize", syncSafeAreas);
+  }, [syncSafeAreas]);
 
+  useEffect(() => {
+    const onFullScreenChange = () => setIsFullScreen(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", onFullScreenChange);
+    return () => document.removeEventListener("fullscreenchange", onFullScreenChange);
+  }, []);
+
+  const handleFullScreen = () => {
+    document.documentElement.requestFullscreen().catch(() => {
+      // The browser declined; the app stays in the normal view.
+    });
+  };
+
+  const hideBar = () => {
+    setIsBarHidden(true);
+    try {
+      sessionStorage.setItem(`preview-bar-hidden-${id}`, "1");
+    } catch {
+      // best-effort; the bar comes back on the next load
+    }
+  };
+
+  useEffect(() => {
     const onBeforeInstallPrompt = (event: Event) => {
       const promptEvent = event as BeforeInstallPromptEvent;
       promptEvent.preventDefault();
@@ -807,11 +899,13 @@ export default function PreviewClient() {
     try {
       const previewAssets = readPreviewAssets(id);
       const codeWithAssets = resolveCodeAssetPlaceholders(id, previewData.code);
-      const manifestUrl = `/preview/${id}/manifest.json?name=${encodeURIComponent(previewData.name)}${
-        hasGeneratedIcon ? "&generated=1" : ""
-      }${
-        iconVersion ? `&v=${iconVersion}` : ""
-      }`;
+      const manifestUrl = buildManifestUrl(
+        id,
+        previewData.name,
+        hasGeneratedIcon,
+        iconVersion,
+        appMeta,
+      );
       const standaloneHTML = buildStandaloneHTML(
         codeWithAssets,
         previewData.language,
@@ -914,151 +1008,29 @@ export default function PreviewClient() {
   }
 
   return (
-    <>
-      {!isInstalled && (
-        <button
-          type="button"
-          onClick={handleInstallClick}
-          disabled={isInstalling}
-          style={{
-            position: "fixed",
-            top: "1rem",
-            right: "1rem",
-            zIndex: 1000,
-            backgroundColor: "#18181b",
-            color: "white",
-            border: "none",
-            borderRadius: "9999px",
-            padding: "0.65rem 1rem",
-            fontSize: "0.875rem",
-            fontWeight: 600,
-            cursor: isInstalling ? "wait" : "pointer",
-            boxShadow: "0 6px 20px rgba(0,0,0,0.2)",
-          }}
-          aria-label="Install this app"
-        >
-          {isInstalling
-            ? "Opening install..."
-            : deferredInstallPrompt
-              ? "Install App"
-              : "How to install"}
-        </button>
-      )}
-      {!isInstalled && showIconRefreshNotice ? (
-        <div
-          style={{
-            position: "fixed",
-            top: "4.25rem",
-            left: "1rem",
-            zIndex: 1000,
-            width: "min(28rem, calc(100vw - 2rem))",
-            borderRadius: "0.9rem",
-            backgroundColor: "rgba(24, 24, 27, 0.94)",
-            color: "white",
-            padding: "0.9rem 1rem",
-            boxShadow: "0 14px 30px rgba(0,0,0,0.24)",
-          }}
-          role="status"
-        >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "flex-start",
-              justifyContent: "space-between",
-              gap: "0.75rem",
-            }}
-          >
-            <div>
-              <p
-                style={{
-                  margin: 0,
-                  fontSize: "0.88rem",
-                  fontWeight: 700,
-                }}
-              >
-                Icon update note
-              </p>
-              <p
-                style={{
-                  margin: "0.35rem 0 0",
-                  fontSize: "0.8rem",
-                  lineHeight: 1.45,
-                  color: "rgba(255,255,255,0.82)",
-                }}
-              >
-                Installed app icons do not always refresh automatically after an update.
-                If the installed icon still looks old, uninstall and reinstall the app to
-                apply the new icon.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={dismissIconRefreshNotice}
-              style={{
-                border: "none",
-                borderRadius: "9999px",
-                backgroundColor: "rgba(255,255,255,0.14)",
-                color: "white",
-                padding: "0.38rem 0.7rem",
-                fontSize: "0.78rem",
-                fontWeight: 600,
-                cursor: "pointer",
-                whiteSpace: "nowrap",
-              }}
-            >
-              Dismiss
-            </button>
-          </div>
-        </div>
-      ) : null}
-      {!isInstalled ? (
-        <>
-          <button
-            type="button"
-            onClick={handleRefreshInstalledApp}
-            disabled={isRefreshingInstallCache}
-            style={{
-              position: "fixed",
-              top: "4.25rem",
-              right: "1rem",
-              zIndex: 1000,
-              backgroundColor: "#2563eb",
-              color: "white",
-              border: "none",
-              borderRadius: "9999px",
-              padding: "0.6rem 1rem",
-              fontSize: "0.82rem",
-              fontWeight: 600,
-              cursor: isRefreshingInstallCache ? "wait" : "pointer",
-              boxShadow: "0 6px 20px rgba(0,0,0,0.2)",
-              opacity: isRefreshingInstallCache ? 0.75 : 1,
-            }}
-            aria-label="Refresh installed app"
-          >
-            {isRefreshingInstallCache ? "Refreshing..." : "Refresh Installed App"}
-          </button>
-          {refreshInstallStatus ? (
-            <div
-              style={{
-                position: "fixed",
-                top: "7.65rem",
-                right: "1rem",
-                zIndex: 1000,
-                maxWidth: "24rem",
-                borderRadius: "0.75rem",
-                backgroundColor: "rgba(24, 24, 27, 0.92)",
-                color: "white",
-                padding: "0.65rem 0.8rem",
-                fontSize: "0.78rem",
-                lineHeight: 1.35,
-                boxShadow: "0 10px 24px rgba(0,0,0,0.22)",
-              }}
-              role="status"
-            >
-              {refreshInstallStatus}
-            </div>
-          ) : null}
-        </>
+    <div
+      style={{
+        position: "fixed",
+        inset: 0,
+        display: "flex",
+        flexDirection: "column",
+        backgroundColor: appMeta.theme ?? "white",
+      }}
+    >
+      {isBarVisible ? (
+        <PreviewBar
+          appName={previewData.name}
+          canPromptInstall={Boolean(deferredInstallPrompt)}
+          isInstalling={isInstalling}
+          onInstall={handleInstallClick}
+          isRefreshing={isRefreshingInstallCache}
+          refreshStatus={refreshInstallStatus}
+          onRefresh={handleRefreshInstalledApp}
+          showIconNote={showIconRefreshNotice}
+          onDismissIconNote={dismissIconRefreshNotice}
+          onFullScreen={document.fullscreenEnabled ? handleFullScreen : null}
+          onClose={hideBar}
+        />
       ) : null}
       {showInstallHelp && !isInstalled && (
         <div
@@ -1131,20 +1103,50 @@ export default function PreviewClient() {
           </div>
         </div>
       )}
-      <iframe
-        ref={iframeRef}
+      <div
         style={{
-          position: "fixed",
-          inset: 0,
-          width: "100%",
-          height: "100%",
-          border: "none",
-          backgroundColor: "white",
+          flex: 1,
+          minHeight: 0,
+          // Apps that handle safe areas draw edge to edge and get the insets as
+          // CSS variables. Older apps are kept inside the safe area instead.
+          ...(appHandlesSafeAreas
+            ? {}
+            : {
+                paddingTop: isBarVisible ? 0 : "env(safe-area-inset-top)",
+                paddingRight: "env(safe-area-inset-right)",
+                paddingBottom: "env(safe-area-inset-bottom)",
+                paddingLeft: "env(safe-area-inset-left)",
+              }),
         }}
-        sandbox="allow-scripts allow-modals allow-forms allow-popups allow-same-origin"
-        title="Preview App"
+      >
+        <iframe
+          ref={iframeRef}
+          onLoad={syncSafeAreas}
+          style={{
+            display: "block",
+            width: "100%",
+            height: "100%",
+            border: "none",
+            backgroundColor: "white",
+          }}
+          sandbox="allow-scripts allow-modals allow-forms allow-popups allow-same-origin"
+          title="Preview App"
+        />
+      </div>
+      <div
+        ref={safeAreaProbeRef}
+        aria-hidden="true"
+        style={{
+          position: "absolute",
+          visibility: "hidden",
+          pointerEvents: "none",
+          paddingTop: "env(safe-area-inset-top)",
+          paddingRight: "env(safe-area-inset-right)",
+          paddingBottom: "env(safe-area-inset-bottom)",
+          paddingLeft: "env(safe-area-inset-left)",
+        }}
       />
-    </>
+    </div>
   );
 }
 
@@ -1322,6 +1324,7 @@ function buildStandaloneHTML(
   language = detectEffectiveLanguage(code, language);
 
   const processedCode = processCode(code, language);
+  const themeColor = parseAppMeta(code).theme ?? "#ffffff";
 
   // For raw HTML, wrap it with the manifest + SW registration
   if (language === "html") {
@@ -1331,23 +1334,16 @@ function buildStandaloneHTML(
       }
     <\/script>`;
     const manifestLink = `<link rel="manifest" href="${manifestHref}">`;
-    const metaTheme = `<meta name="theme-color" content="#ffffff">`;
-
-    if (code.includes("</head>")) {
-      return code.replace(
-        "</head>",
-        `${manifestLink}\n${metaTheme}\n${swScript}\n</head>`,
-      );
-    }
-    return `${manifestLink}\n${metaTheme}\n${swScript}\n${code}`;
+    const metaTheme = `<meta name="theme-color" content="${themeColor}">`;
+    return wrapHtmlApp(code, `${manifestLink}\n${metaTheme}\n${swScript}\n`);
   }
 
   return `<!DOCTYPE html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#ffffff" />
+    ${getAppViewportTag(code)}
+    <meta name="theme-color" content="${themeColor}" />
     <title>${appName}</title>
     <link rel="manifest" href="${manifestHref}">
     <link rel="apple-touch-icon" href="${iconHref}">
@@ -1371,19 +1367,7 @@ function buildStandaloneHTML(
         navigator.serviceWorker.register('/preview-sw.js', { scope: '/preview' });
       }
     <\/script>
-    <style>
-      body {
-        margin: 0;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-        background-color: white;
-        color: #18181b;
-      }
-      #root { padding: 0; min-height: 100vh; }
-      ::-webkit-scrollbar { width: 8px; }
-      ::-webkit-scrollbar-track { background: #f1f1f1; }
-      ::-webkit-scrollbar-thumb { background: #888; border-radius: 4px; }
-      ::-webkit-scrollbar-thumb:hover { background: #555; }
-    </style>
+    <style>${REACT_APP_CSS}</style>
   </head>
   <body>
     <div id="root"></div>
@@ -1454,7 +1438,7 @@ function buildStandaloneHTML(
           const { size = 24, color = 'currentColor', strokeWidth = 2, className, style, ...rest } = props || {};
           if (!__iconHtmlCache[kebabName]) {
             try {
-              const iconDef = window.lucide?.icons?.[kebabName];
+              const iconDef = window.lucide?.icons?.[displayName] || window.lucide?.icons?.[kebabName];
               if (iconDef && window.lucide?.createElement) {
                 const svgEl = window.lucide.createElement(iconDef);
                 __iconHtmlCache[kebabName] = svgEl.innerHTML;
@@ -1551,7 +1535,7 @@ function buildPreviewHTML(
   language = detectEffectiveLanguage(code, language);
 
   if (language === "html") {
-    return code;
+    return wrapHtmlApp(code);
   }
 
   const processedCode = processCode(code, language);
@@ -1560,7 +1544,7 @@ function buildPreviewHTML(
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    ${getAppViewportTag(code)}
     <title>${appName}</title>
     <script src="https://unpkg.com/@babel/standalone@7/babel.min.js"><\/script>
     <script src="https://unpkg.com/react@18/umd/react.production.min.js"><\/script>
@@ -1575,19 +1559,7 @@ function buildPreviewHTML(
         ]
       });
     <\/script>
-    <style>
-      body {
-        margin: 0;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-        background-color: white;
-        color: #18181b;
-      }
-      #root { padding: 0; min-height: 100vh; }
-      ::-webkit-scrollbar { width: 8px; }
-      ::-webkit-scrollbar-track { background: #f1f1f1; }
-      ::-webkit-scrollbar-thumb { background: #888; border-radius: 4px; }
-      ::-webkit-scrollbar-thumb:hover { background: #555; }
-    </style>
+    <style>${REACT_APP_CSS}</style>
   </head>
   <body>
     <div id="root"></div>
@@ -1658,7 +1630,7 @@ function buildPreviewHTML(
           const { size = 24, color = 'currentColor', strokeWidth = 2, className, style, ...rest } = props || {};
           if (!__iconHtmlCache[kebabName]) {
             try {
-              const iconDef = window.lucide?.icons?.[kebabName];
+              const iconDef = window.lucide?.icons?.[displayName] || window.lucide?.icons?.[kebabName];
               if (iconDef && window.lucide?.createElement) {
                 const svgEl = window.lucide.createElement(iconDef);
                 __iconHtmlCache[kebabName] = svgEl.innerHTML;
@@ -1819,25 +1791,7 @@ function processCode(code: string, language: string): string {
       ? `\nconst App = ${defaultExportName};\n`
       : "");
 
-  // Escape LaTeX math in JSX
-  let result = cleanedCode;
-  result = result.replace(
-    /\$\$([\s\S]*?)\$\$/g,
-    (_m: string, inner: string) => {
-      const escaped = inner
-        .replace(/\\/g, "\\\\")
-        .replace(/"/g, '\\"')
-        .replace(/\n/g, "\\n");
-      return '{"$$' + escaped + '$$"}';
-    },
-  );
-  result = result.replace(/\$([^$\n]+?)\$/g, (_m: string, inner: string) => {
-    if (/[\\^_]/.test(inner) || /^[A-Za-z]$/.test(inner)) {
-      const escaped = inner.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-      return '{"$' + escaped + '$"}';
-    }
-    return _m;
-  });
+  const result = escapeJsxMath(cleanedCode);
 
   return [externalImportPreamble, result].filter(Boolean).join("\n");
 }
